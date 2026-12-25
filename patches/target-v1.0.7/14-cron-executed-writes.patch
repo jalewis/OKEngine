@@ -1,0 +1,485 @@
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index 1222633ca09ba590452bf74cae03c955b3243f37..b68ef4503f32249f07242e2b5608f12e6a3ec6c2 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -2445,6 +2445,7 @@ def run_job(
+     # OKEngine 13: published on the CALLER's dict (run_in_process shares it). Reset before any
+     # early-return gate: cron-plus reads an absent key as "unpatched runtime" and stays silent.
+     job["_okengine_executed_tool_calls"] = 0
++    job["_okengine_executed_writes"] = []  # OKEngine 14: same contract
+ 
+     _cron_session_id = (owner_execution[1] if owner_execution is not None else
+                         f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}")
+@@ -2490,20 +2491,28 @@ def run_job(
+         _audit = _FireAudit(job, job_id, model)
+ 
+         from tools.tool_execution_telemetry import capture_completed_tool_handlers
++        from tools.okengine_write_telemetry import capture_okengine_writes
+         _completed_count = 0
+         _completed_lock = threading.Lock()
++        _executed_writes: list[dict] = []
++        _writes_lock = threading.Lock()
+ 
+         def _record_completed(_name: str) -> None:
+             nonlocal _completed_count
+             with _completed_lock:
+                 _completed_count += 1
+ 
+-        # The watchdog runs the turn in a copied context, so tool threads inherit this sink.
+-        with capture_completed_tool_handlers(_record_completed):
++        def _record_write(receipt: dict) -> None:
++            with _writes_lock:
++                _executed_writes.append(receipt)
++
++        # The watchdog runs the turn in a copied context, so tool threads inherit these sinks.
++        with capture_completed_tool_handlers(_record_completed), capture_okengine_writes(_record_write):
+             result = _run_agent_with_watchdog(
+                 agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+                 worker_state=_worker_state)
+         job["_okengine_executed_tool_calls"] = _completed_count
++        job["_okengine_executed_writes"] = list(_executed_writes)
+         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
+                 and _cron_failure_marker_error(final_response) is None):
+diff --git a/tests/cron/test_okengine_executed_writes.py b/tests/cron/test_okengine_executed_writes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ff8ee2de33843d9d270d86c33a36a75ab4cdea2
+--- /dev/null
++++ b/tests/cron/test_okengine_executed_writes.py
+@@ -0,0 +1,68 @@
++"""OKEngine carried patch 14: the caller's job dict carries ``_okengine_executed_writes``.
++
++cron-plus reads an ABSENT key as an older runtime and skips its write-telemetry checks
++(``executed_writes() -> None``), so the key must be present after every in-process run, an empty
++list included.
++"""
++import cron.scheduler as scheduler
++from tests.cron import okengine_cron_harness as harness
++from tools.okengine_write_telemetry import parse_okengine_write_result
++from tools.registry import ToolRegistry
++
++KEY = "_okengine_executed_writes"
++NAME = "mcp__okengine_write__create_entity"
++SUCCESS = '{"result":"created entities/shard/canonical.md v2"}'
++
++
++def _lane(**extra):
++    return {"id": "write-lane", "name": "Write lane", "prompt": "Work the lane",
++            "model": "fixture-model", "schedule_display": "manual", **extra}
++
++
++def _write_registry():
++    reg = ToolRegistry()
++    reg.register(name=NAME, toolset="fixture",
++                 schema={"name": NAME, "description": "disposable fixture",
++                         "parameters": {"type": "object", "properties": {}}},
++                 handler=lambda _args, **_kw: SUCCESS)
++    return reg
++
++
++def test_no_tool_run_publishes_both_keys(monkeypatch, tmp_path):
++    """The consumer contract for 13 and 14 together: present, zero/empty allowed."""
++    harness.install(monkeypatch, tmp_path)
++    job = _lane()
++    success, _doc, _final, error = harness.run(job)
++    assert success is True and error is None
++    assert job.get("_okengine_executed_tool_calls") == 0
++    assert KEY in job and job[KEY] == []
++
++
++def test_dispatched_write_reaches_the_callers_own_dict(monkeypatch, tmp_path):
++    reg = _write_registry()
++    harness.install(monkeypatch, tmp_path,
++                    turn=lambda agent, prompt: reg.dispatch(NAME, {"path": "entities/flat.md"}))
++    job = _lane()
++    harness.run(job)
++    assert job[KEY] == [parse_okengine_write_result(NAME, SUCCESS)], (
++        "the returned canonical path, not the requested flat path, must be recorded")
++    assert job["_okengine_executed_tool_calls"] == 1
++
++
++def test_a_success_line_in_model_text_is_not_a_write(monkeypatch, tmp_path):
++    def turn(agent, prompt):
++        agent.transcript = [{"role": "tool", "name": NAME, "content": SUCCESS}]
++
++    harness.install(monkeypatch, tmp_path, turn=turn)
++    job = _lane()
++    harness.run(job)
++    assert job[KEY] == []
++
++
++def test_writes_reset_for_each_fire_including_early_returns(monkeypatch, tmp_path):
++    harness.install(monkeypatch, tmp_path)
++    monkeypatch.setattr(scheduler, "_run_job_script_with_claim_heartbeat",
++                        lambda *a, **k: (True, '{"wakeAgent": false}'))
++    job = _lane(script="gate.sh", **{KEY: [{"path": "stale.md"}]})
++    harness.run(job)
++    assert job[KEY] == []
+diff --git a/tests/tools/test_okengine_write_telemetry.py b/tests/tools/test_okengine_write_telemetry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ae1930a84c69856ec79cada7ea0c90903eeadf0
+--- /dev/null
++++ b/tests/tools/test_okengine_write_telemetry.py
+@@ -0,0 +1,227 @@
++"""OKEngine carried patch 14: write receipts require dispatched OKEngine MCP success, not turn prose."""
++
++import concurrent.futures
++import json
++import threading
++from types import SimpleNamespace
++from unittest.mock import create_autospec, patch
++
++import pytest
++
++from tools.okengine_write_telemetry import (
++    capture_okengine_writes, parse_okengine_write_result,
++    record_okengine_write_result)
++from tools.registry import ToolRegistry
++from tools.mcp.handlers import _render_call_tool_result
++from tools.context import propagate_context_to_thread
++import tools.results
++
++NAME = "mcp__okengine_write__create_entity"
++
++
++@pytest.mark.parametrize("text,operation,path,version", [
++    ("created entities/shard/one.md v1", "created", "entities/shard/one.md", 1),
++    ("updated entities/shard/one.md v12 (id one)", "updated", "entities/shard/one.md", 12),
++    ("patched entities/shard/one.md v13 (review flagged)", "patched", "entities/shard/one.md", 13),
++    ("tombstoned entities/shard/one.md v14 (file retained, not deleted)",
++     "tombstoned", "entities/shard/one.md", 14),
++    ("appended to 'Evidence' in entities/shard/one.md v15 (section exists)",
++     "appended", "entities/shard/one.md", 15),
++    ("converged into entities/shard/one.md (id one) v16: +1 added",
++     "converged", "entities/shard/one.md", 16),
++])
++def test_write_server_success_forms_preserve_canonical_path(text, operation, path, version):
++    receipt = parse_okengine_write_result(NAME, json.dumps({"result": text}))
++    assert receipt == {"operation": operation, "path": path,
++                       "version": version, "tool": NAME}
++
++
++# A per-lane write server's name can exceed the provider's 64-char tool-name limit, and the clamp
++# truncates BEFORE the `__` that separates server from tool. Requiring three `__` components
++# dropped every write those lanes made, and their runs then failed a completion contract while the
++# pages had genuinely changed on disk (v199->v200).
++@pytest.mark.parametrize("server,tool", [
++    ("okengine-write-okengine-predictions-prediction-falsification-search", "append_section"),
++    ("okengine-write-okengine-predictions-candidate-watch", "create_entity"),
++])
++def test_a_clamped_write_tool_name_is_still_recognised(server, tool):
++    from tools.mcp.schema import mcp_prefixed_tool_name
++
++    clamped = mcp_prefixed_tool_name(server, tool)
++    assert len(clamped) <= 64 and clamped.count("__") == 1, clamped
++    receipt = parse_okengine_write_result(
++        clamped, '{"result":"created entities/shard/one.md v2"}')
++    assert receipt is not None and receipt["path"] == "entities/shard/one.md"
++
++
++@pytest.mark.parametrize("not_a_name", [None, 123, b"mcp__okengine_write__create_entity"])
++def test_a_non_string_tool_name_is_rejected(not_a_name):
++    """Dispatch metadata is wire-shaped, not guaranteed typed: the pre-#840 parser guarded this
++    (`if isinstance(name, str) else []`) and the rewrite must keep doing so rather than raising
++    inside telemetry and losing the whole run's writes."""
++    assert parse_okengine_write_result(
++        not_a_name, '{"result":"created entities/a.md v1"}') is None
++
++
++def test_a_short_name_keeps_its_three_components(self_check=None):
++    """The natural form must not regress while the clamped one is accepted."""
++    from tools.mcp.schema import mcp_prefixed_tool_name
++
++    natural = mcp_prefixed_tool_name("okengine-write-okengine-lacuna", "append_section")
++    assert natural.count("__") == 2, natural
++    assert parse_okengine_write_result(
++        natural, '{"result":"created entities/shard/one.md v2"}') is not None
++
++
++@pytest.mark.parametrize("name,result", [
++    ("mcp__other__create_entity", '{"result":"created entities/a.md v1"}'),
++    ("mcp__okengine_writer__create_entity", '{"result":"created entities/a.md v1"}'),
++    (NAME, '{"error":"not connected"}'),
++    (NAME, '{"error":"write refused","result":"created entities/a.md v1"}'),
++    (NAME, '{"result":"refused: created entities/a.md v1"}'),
++    (NAME, '{"result":"created ../outside.md v1"}'),
++    (NAME, '{"result":"created /absolute.md v1"}'),
++    (NAME, '{"result":"created entities//bad.md v1"}'),
++    (NAME, '{"result":"created entities/./bad.md v1"}'),
++    (NAME, '{"result":"created entities/../bad.md v1"}'),
++    (NAME, '{"result":"created entities\\\\bad.md v1"}'),
++    (NAME, '{"result":null}'),
++    (NAME, '{"result":42}'),
++    (NAME, '{"result":[]}'),
++    (NAME, '{"result":"created entities/a.md v0"}'),
++    (NAME, '{"result":"created entities/a.md v9999999999999999999"}'),
++    (NAME, '{"result":"created entities/a.md v1suffix"}'),
++    (NAME, "not json"),
++])
++def test_nonwrite_error_or_unsafe_path_cannot_make_receipt(name, result):
++    assert parse_okengine_write_result(name, result) is None
++
++
++def test_real_mcp_result_renderer_contract_reaches_write_parser():
++    success = SimpleNamespace(
++        content=[SimpleNamespace(type="text", text="created entities/shard/one.md v3")],
++        isError=False, structuredContent=None, meta=None)
++    rejected = SimpleNamespace(
++        content=[SimpleNamespace(type="text", text="created entities/shard/one.md v3")],
++        isError=True, structuredContent=None, meta=None)
++    assert parse_okengine_write_result(
++        NAME, _render_call_tool_result(success, "okengine-write"))["version"] == 3
++    assert parse_okengine_write_result(
++        NAME, _render_call_tool_result(rejected, "okengine-write")) is None
++
++
++def _registry(handler):
++    registry = ToolRegistry()
++    registry.register(
++        name=NAME, toolset="fixture",
++        schema={"name": NAME, "description": "disposable fixture",
++                "parameters": {"type": "object", "properties": {}}},
++        handler=handler,
++    )
++    return registry
++
++
++def test_registry_records_success_result_but_not_application_error():
++    calls = []
++
++    def handler(args, **_kwargs):
++        calls.append(args)
++        if args.get("error"):
++            return '{"error":"write refused"}'
++        return '{"result":"created entities/shard/canonical.md v2"}'
++
++    registry = _registry(handler)
++    writes = []
++    with capture_okengine_writes(writes.append):
++        assert json.loads(registry.dispatch(NAME, {"requested": "entities/flat.md"}))["result"]
++        assert "error" in json.loads(registry.dispatch(NAME, {"error": True}))
++    assert calls == [{"requested": "entities/flat.md"}, {"error": True}]
++    assert writes == [{"operation": "created", "path": "entities/shard/canonical.md",
++                       "version": 2, "tool": NAME}], (
++        "the returned canonical path, not the model's requested flat path, must be recorded")
++    registry.dispatch(NAME, {})
++    assert len(writes) == 1, "the sink must reset outside the cron fire"
++
++
++def test_telemetry_sink_exception_does_not_retry_committed_write(caplog):
++    calls = []
++
++    def handler(args, **_kwargs):
++        calls.append(args)
++        return '{"result":"created entities/shard/canonical.md v2"}'
++
++    def broken_sink(_receipt):
++        raise RuntimeError("disposable sink failure")
++
++    registry = _registry(handler)
++    with capture_okengine_writes(broken_sink):
++        result = registry.dispatch(NAME, {"requested": "entities/flat.md"})
++    assert json.loads(result)["result"] == "created entities/shard/canonical.md v2"
++    assert calls == [{"requested": "entities/flat.md"}], (
++        "telemetry failure must not cause a second committed MCP write")
++    assert any("write telemetry sink failed" in row.message for row in caplog.records)
++
++
++def test_parallel_registry_write_results_are_scoped_to_one_fire():
++    registry = _registry(lambda _args, **_kwargs: '{"result":"created entities/a.md v1"}')
++    writes = []
++    lock = threading.Lock()
++
++    def record(receipt):
++        with lock:
++            writes.append(receipt)
++
++    with capture_okengine_writes(record):
++        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
++            futures = [pool.submit(propagate_context_to_thread(registry.dispatch), NAME, {})
++                       for _ in range(20)]
++            assert all("result" in json.loads(f.result()) for f in futures)
++    assert len(writes) == 20
++
++
++def test_delegated_child_write_is_recorded_like_the_old_series():
++    """Open point from the 1.0 triage: writes by delegate_task children. On v0.21.3 and v1.0.7 both,
++    a child runs in a copied context (agent/subagents/child_run.py), so its write reaches the
++    parent fire's sink. Kept as is."""
++    import contextvars
++
++    from agent.delegation_context import delegated_child_context
++
++    registry = _registry(lambda _args, **_kwargs: '{"result":"created entities/a.md v1"}')
++    writes = []
++
++    def child():
++        with delegated_child_context("child-session"):
++            return registry.dispatch(NAME, {})
++
++    with capture_okengine_writes(writes.append):
++        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
++            pool.submit(contextvars.copy_context().run, child).result()
++    assert [w["path"] for w in writes] == ["entities/a.md"]
++
++
++def test_unknown_write_tool_dispatch_error_is_not_a_receipt():
++    registry = _registry(lambda _args, **_kwargs: '{"result":"created entities/a.md v1"}')
++    writes = []
++    with capture_okengine_writes(writes.append):
++        registry.dispatch("mcp__okengine_write__not_registered", {})
++    assert writes == []
++
++
++def test_raising_write_handler_with_a_faulting_sanitizer_returns_raw_error_and_no_receipt():
++    """A write handler that raises is never a receipt, even when the error sanitizer itself faults:
++    dispatch still returns the raw failure as a tool error instead of raising."""
++    def handler(_args, **_kwargs):
++        raise RuntimeError("write server connection reset")
++
++    registry = _registry(handler)
++    sanitizer = create_autospec(tools.results._sanitize_tool_error,
++                                side_effect=ValueError("sanitizer pattern table corrupt"))
++    writes = []
++    with patch.object(tools.results, "_sanitize_tool_error", sanitizer), \
++            capture_okengine_writes(writes.append):
++        result = registry.dispatch(NAME, {})
++    sanitizer.assert_called_once()
++    assert json.loads(result) == {
++        "error": "Tool execution failed: RuntimeError: write server connection reset"}
++    assert writes == []
+diff --git a/tools/okengine_write_telemetry.py b/tools/okengine_write_telemetry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d99971331b6e67666155ef8c626f577e59d73ef6
+--- /dev/null
++++ b/tools/okengine_write_telemetry.py
+@@ -0,0 +1,115 @@
++"""OKEngine carried patch 14: execution-time OKEngine MCP write receipts for one cron fire.
++
++The MCP write server's result is the canonical post-shard path. Model-authored
++messages and later-compacted turn history are never evidence of a write. The sink
++is a ContextVar, so writes made by delegate children that run in a copied context
++are recorded too, as on the v0.21.3 series.
++"""
++
++from contextlib import contextmanager
++from contextvars import ContextVar
++import json
++import logging
++import re
++from typing import Callable, Iterator, Optional
++
++logger = logging.getLogger(__name__)
++_write_sink: ContextVar[Optional[Callable[[dict], None]]] = ContextVar(
++    "hermes_okengine_executed_write_sink", default=None)
++
++_DIRECT = re.compile(
++    r"\A(?P<operation>created|updated|patched|tombstoned) "
++    r"(?P<path>[^\s]+) v(?P<version>[1-9][0-9]{0,17})(?=\s|$)")
++_APPEND = re.compile(
++    r"\Aappended to '[^\n']*' in (?P<path>[^\s]+) "
++    r"v(?P<version>[1-9][0-9]{0,17})(?=\s|$)")
++_CONVERGE = re.compile(
++    r"\Aconverged into (?P<path>[^\s]+) \(id [^)]+\) "
++    r"v(?P<version>[1-9][0-9]{0,17})(?=:|\s|$)")
++
++
++@contextmanager
++def capture_okengine_writes(sink: Callable[[dict], None]) -> Iterator[None]:
++    token = _write_sink.set(sink)
++    try:
++        yield
++    finally:
++        _write_sink.reset(token)
++
++
++def _canonical_path(raw: str) -> str | None:
++    if (not raw or raw.startswith("/") or "\\" in raw or "//" in raw
++            or raw.endswith("/")):
++        return None
++    if any(part in {"", ".", ".."} for part in raw.split("/")):
++        return None
++    return raw
++
++
++def _is_write_server_tool(name: object) -> bool:
++    """Is this the dispatched name of an okengine write-server tool?
++
++    Accepts the CLAMPED form as well as the natural one. `mcp_prefixed_tool_name` shortens any
++    name over the provider's 64-char limit to `<truncated>_<8-hex>`, and the truncation can fall
++    before the `__` that separates server from tool -- so a long-named per-lane write server
++    arrives as TWO `__`-separated components, not three:
++
++        mcp__okengine_write_okengine_predictions_prediction_falsification_search__append_section
++        -> mcp__okengine_write_okengine_predictions_prediction_fal_4a3004f3
++
++    Requiring three components dropped every write those lanes made (okengine#840). The run read
++    `writes=[]` and its completion contract failed a run that had genuinely written: on one live
++    vault `predictions/ai-output-provenance-lacuna-fill` went v199->v200 on disk while its receipt
++    recorded nothing. Short-named lanes were unaffected, so it looked lane-specific for weeks.
++
++    The `okengine_write` prefix must still end on a component boundary, so a different server
++    called `okengine_writer` is NOT a write server.
++    """
++    if not isinstance(name, str):
++        return False
++    parts = name.split("__", 2)
++    if len(parts) < 2 or parts[0] != "mcp":
++        return False
++    server = parts[1]
++    return server == "okengine_write" or server.startswith("okengine_write_")
++
++
++def parse_okengine_write_result(name: str, result: object) -> dict | None:
++    """Accept an exact write-server success line from a dispatched MCP result."""
++    if not _is_write_server_tool(name):
++        return None
++    try:
++        payload = json.loads(result) if isinstance(result, str) else result
++    except (TypeError, ValueError):
++        return None
++    if not isinstance(payload, dict) or "error" in payload:
++        return None
++    text = payload.get("result")
++    if not isinstance(text, str):
++        return None
++    # No search: a note or model-like preamble mentioning a success line is not
++    # a write-server acknowledgement. Never trust the requested argument path.
++    hit = _DIRECT.match(text) or _APPEND.match(text) or _CONVERGE.match(text)
++    if hit is None:
++        return None
++    path = _canonical_path(hit.group("path"))
++    if path is None:
++        return None
++    operation = hit.groupdict().get("operation") or (
++        "appended" if hit.re is _APPEND else "converged")
++    return {"operation": operation, "path": path,
++            "version": int(hit.group("version")), "tool": name}
++
++
++def record_okengine_write_result(name: str, result: object) -> None:
++    sink = _write_sink.get()
++    if sink is None:
++        return
++    receipt = parse_okengine_write_result(name, result)
++    if receipt is None:
++        return
++    try:
++        sink(receipt)
++    except Exception:
++        # A telemetry failure must not retry a write that already committed.
++        logger.exception("OKEngine write telemetry sink failed for %s", name)
+diff --git a/tools/registry.py b/tools/registry.py
+index e801c045ddab868c15e344550935cba8e1244d45..a85cda76c5d4d2de7b84e120b339cf5759cfafaa 100644
+--- a/tools/registry.py
++++ b/tools/registry.py
+@@ -1042,6 +1042,9 @@ class ToolRegistry:
+                 # turned into a contract error above and is not a completion.
+                 from tools.tool_execution_telemetry import record_completed_tool_handler
+                 record_completed_tool_handler(name)
++            # OKEngine 14: an exact okengine write-server success line becomes a write receipt.
++            from tools.okengine_write_telemetry import record_okengine_write_result
++            record_okengine_write_result(name, normalized)
+             return flag_unknown_args(normalized, name, unknown, valid)
+         except Exception as e:
+             # exc_info already renders the exception, so keep the message copy bounded.

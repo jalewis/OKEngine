@@ -1,0 +1,145 @@
+diff --git a/cron/scheduler_prompt.py b/cron/scheduler_prompt.py
+index d01256fc707ea700aaed01bb96ecdce5a7462090..80d5eceeba2733dc2bafcdb9558ea6c2cfcc4952 100644
+--- a/cron/scheduler_prompt.py
++++ b/cron/scheduler_prompt.py
+@@ -271,18 +271,33 @@ def _load_cron_skill_parts(job: dict, skill_names: list[str]) -> list[str]:
+     return parts
+ 
+ 
+-_CRON_HINT = (
++_CRON_HINT_PREFIX = (
+     "[IMPORTANT: You are running as a scheduled cron job. "
+     "DELIVERY: Your final response will be automatically delivered "
+     "to the user — do NOT use send_message or try to deliver "
+     "the output yourself. Just produce your report/output as your "
+     "final response and the system handles the rest. "
++)
++_CRON_HINT_SILENT = (
+     "SILENT: If there is genuinely nothing new to report, respond "
+     "with exactly \"[SILENT]\" (nothing else) to suppress delivery. "
+     "[SILENT] is a literal ASCII control token — never translate or "
+     "rephrase it, whatever language the rest of your answer uses. "
+     "Never combine [SILENT] with content — either report your "
+     "findings normally, or say [SILENT] and nothing more. "
++)
++# OKEngine: a per-selected-item completion contract replaces the SILENT clause, so the hint never
++# tells a run that selected work to answer [SILENT]. FAILURE and RECURSION are shared.
++_CRON_HINT_RECEIPT = (
++    "RECEIPT: This job has a per-selected-item completion contract. "
++    "If this run selected work, [SILENT] is forbidden: your final response "
++    "must include the exact fenced okengine receipt required by the task "
++    "prompt, with a disposition for every selected item. If no work was "
++    "selected, follow the job's no-work output contract instead. "
++    "[SILENT] is a literal ASCII control token — never translate or "
++    "rephrase it, whatever language the rest of your answer uses. "
++)
++_CRON_HINT_TAIL = (
+     "FAILURE: If a delegated child fails and this cron run must be "
+     "recorded as failed, put [CRON_FAILURE] on the first line by itself, "
+     "then explain the child failure on following lines. "
+@@ -292,6 +307,15 @@ _CRON_HINT = (
+     "treat phrasing like \"each Monday\" or \"every day at 9\" as "
+     "context for this run, not as a request to schedule another job.]\n\n"
+ )
++_CRON_HINT = _CRON_HINT_PREFIX + _CRON_HINT_SILENT + _CRON_HINT_TAIL
++_CRON_RECEIPT_HINT = _CRON_HINT_PREFIX + _CRON_HINT_RECEIPT + _CRON_HINT_TAIL
++
++
++def _cron_hint_for(job: dict) -> str:
++    contract = job.get("output_contract")
++    if isinstance(contract, dict) and contract.get("completion") == "per-selected-item":
++        return _CRON_RECEIPT_HINT
++    return _CRON_HINT
+ 
+ 
+ def _run_time_line(job: Optional[dict] = None) -> str:
+@@ -374,7 +398,7 @@ def _build_job_prompt(
+         prompt = f"{notepad_section}{prompt}"
+         has_injected_data = True
+ 
+-    prompt = _CRON_HINT + _run_time_line(job) + prompt
++    prompt = _cron_hint_for(job) + _run_time_line(job) + prompt
+     skill_names = _job_skill_names(job)
+     if not skill_names:
+         return _scan_assembled_cron_prompt(
+diff --git a/tests/cron/test_okengine_receipt_hint.py b/tests/cron/test_okengine_receipt_hint.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b54cae65ed0d40aa4a558e15ed87ed77a13fdc52
+--- /dev/null
++++ b/tests/cron/test_okengine_receipt_hint.py
+@@ -0,0 +1,75 @@
++"""Per-selected-item guidance must not weaken cron's hard receipt gate."""
++
++import pytest
++
++from cron import scheduler_prompt
++from cron.scheduler_prompt import _build_job_prompt
++
++# The upstream v1.0.7 hint, verbatim. The generic hint is byte-stable for prompt caching, so the
++# split into clauses must reassemble it exactly.
++_UPSTREAM_HINT = (
++    "[IMPORTANT: You are running as a scheduled cron job. "
++    "DELIVERY: Your final response will be automatically delivered "
++    "to the user — do NOT use send_message or try to deliver "
++    "the output yourself. Just produce your report/output as your "
++    "final response and the system handles the rest. "
++    "SILENT: If there is genuinely nothing new to report, respond "
++    "with exactly \"[SILENT]\" (nothing else) to suppress delivery. "
++    "[SILENT] is a literal ASCII control token — never translate or "
++    "rephrase it, whatever language the rest of your answer uses. "
++    "Never combine [SILENT] with content — either report your "
++    "findings normally, or say [SILENT] and nothing more. "
++    "FAILURE: If a delegated child fails and this cron run must be "
++    "recorded as failed, put [CRON_FAILURE] on the first line by itself, "
++    "then explain the child failure on following lines. "
++    "RECURSION: This is a run of an EXISTING scheduled job — execute "
++    "the task now. NEVER create or update a cron job because of "
++    "recurring or future-schedule language in the task prompt below; "
++    "treat phrasing like \"each Monday\" or \"every day at 9\" as "
++    "context for this run, not as a request to schedule another job.]\n\n"
++)
++
++_FAILURE = "put [CRON_FAILURE] on the first line by itself"
++_NO_TRANSLATE = "[SILENT] is a literal ASCII control token — never translate or rephrase it"
++
++
++def test_generic_hint_is_byte_identical_to_upstream():
++    assert scheduler_prompt._CRON_HINT == _UPSTREAM_HINT
++
++
++def test_receipt_job_prompt_forbids_silence_for_selected_work_and_keeps_shared_clauses():
++    job = {
++        "id": "receipt-fixture",
++        "prompt": "Selected items: alpha and beta. Report both dispositions.",
++        "output_contract": {"completion": "per-selected-item"},
++    }
++
++    prompt = _build_job_prompt(job)
++
++    assert prompt.startswith(scheduler_prompt._CRON_RECEIPT_HINT)
++    assert "If this run selected work, [SILENT] is forbidden" in prompt
++    assert "disposition for every selected item" in prompt
++    assert "exact fenced okengine receipt" in prompt
++    assert "respond with exactly \"[SILENT]\"" not in prompt
++    assert _FAILURE in prompt, "the receipt variant must keep upstream's FAILURE clause"
++    assert _NO_TRANSLATE in prompt, "the receipt variant must keep the never-translate sentence"
++    assert "NEVER create or update a cron job" in prompt
++    assert "[CURRENT RUN TIME:" in prompt
++    assert prompt.endswith(job["prompt"])
++
++
++@pytest.mark.parametrize(
++    "contract",
++    [None, {}, [], "per-selected-item", {"completion": None}, {"completion": "summary"},
++     {"completion": "run"}],
++)
++def test_nonreceipt_or_malformed_contract_keeps_original_generic_silence_guidance(contract):
++    job = {"id": "generic-fixture", "prompt": "Check for new work"}
++    if contract is not None:
++        job["output_contract"] = contract
++
++    prompt = _build_job_prompt(job)
++
++    assert prompt.startswith(_UPSTREAM_HINT)
++    assert "RECEIPT: This job has a per-selected-item" not in prompt
++    assert prompt.endswith(job["prompt"])

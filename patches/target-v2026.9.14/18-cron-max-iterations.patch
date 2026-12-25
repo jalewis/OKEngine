@@ -1,0 +1,657 @@
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index 1d6c885..5f17458 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -2181,6 +2181,153 @@ class _CronAgentSetup:
+     credential_pool: Any = None
+ 
+ 
++def _resolve_okengine_cron_turn_limit(job: dict, cfg: dict) -> int:
++    """Bound a governed cron lane; explicit per-job limits must be valid integers."""
++    safe_default = 90
++    if "max_iterations" in job:
++        raw = job["max_iterations"]
++        if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= safe_default:
++            raise ValueError(
++                "cron max_iterations must be a positive integer no greater than 90"
++            )
++        return raw
++    from hermes_cli.config import resolve_turn_limit
++
++    agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
++    global_raw = agent_cfg.get("max_turns")
++    if global_raw is None:
++        global_raw = cfg.get("max_turns")
++    return min(resolve_turn_limit(global_raw, default=safe_default), safe_default)
++
++
++# OKEngine write reserve (okengine#945). A lane whose contract requires a write could spend its whole
++# max_iterations reading, compose the artifact, hit the cap and end in the toolless summary turn:
++# "run completion requires at least one verified write; executed writes=0". Five weekly lanes on one
++# vault did that every week for 3-7 weeks. Prompt text cannot fix it (hermes#44370), so once the run
++# is within the reserve and has not written, the next requests offer ONLY the lane's write-server
++# tools and carry a system-placed directive. A reserve of 2+ also leaves a step to retry a write the
++# write path refused.
++OKENGINE_WRITE_RESERVE_DIRECTIVE = (
++    "[OKEngine write reserve] This run must make at least one governed write before it ends, and "
++    "{left} of its {maximum} model calls remain with no write yet. Only the lane's write tools are "
++    "available now. Make the write with what you already have; if the write path refuses it, fix "
++    "the refusal and write again. Do not answer in prose."
++)
++
++
++_UNTRUSTED_OPEN = "<untrusted_tool_result"
++_UNTRUSTED_CLOSE = "\n</untrusted_tool_result>"
++
++
++def _okengine_tool_result_texts(result: Any) -> list:
++    """The dispatched result text(s) of one tool row, out of the untrusted-data envelope.
++
++    A tool row is written by the executor from a real dispatch, never by the model, but MCP output
++    longer than a few characters is stored inside ``<untrusted_tool_result ...>`` with a fixed
++    preamble. The write server's success line is the envelope's body."""
++    items = result if isinstance(result, list) else [result]
++    texts = []
++    for item in items:
++        text = item.get("text") if isinstance(item, dict) else item
++        if not isinstance(text, str):
++            continue
++        if text.startswith(_UNTRUSTED_OPEN) and text.endswith(_UNTRUSTED_CLOSE) and "\n\n" in text:
++            text = text[text.index("\n\n") + 2:-len(_UNTRUSTED_CLOSE)]
++        texts.append(text)
++    return texts
++
++
++def okengine_write_reserve_size(max_iterations: int) -> int:
++    """Calls kept for the write: none below 6 (a lane that small cannot spare them), else a fifth of
++    the budget, at most 3 (attempt, retry after a refusal, one spare)."""
++    if not isinstance(max_iterations, int) or isinstance(max_iterations, bool) or max_iterations < 6:
++        return 0
++    return min(3, max_iterations // 5)
++
++
++def _okengine_write_reserve_applies(job: dict, report_only: bool) -> bool:
++    if report_only or os.environ.get("OKENGINE_CRON_WRITE_RESERVE", "").strip().lower() in {
++            "0", "off", "false", "no"}:
++        return False
++    contract = job.get("output_contract")
++    return isinstance(contract, dict) and contract.get("completion") == "run"
++
++
++def install_okengine_write_reserve(agent: Any, job: dict, max_iterations: int, *,
++                                   report_only: bool = False) -> bool:
++    """Chain a step callback that enforces the write reserve. True when installed.
++
++    The callback runs before every model request with that request's 1-based call number and the
++    previous round's dispatched tool results, which is how it sees a write without trusting prose.
++    It re-applies the narrowing on every reserve call (compaction rebuilds ``agent.tools``) and
++    REBINDS the tool list rather than mutating it, since the definitions list can be shared."""
++    try:
++        return _install_okengine_write_reserve(agent, job, max_iterations, report_only)
++    except Exception:  # installing the reserve must never be why a run fails
++        logger.error("Job '%s': write reserve could not be installed; running without it",
++                     (job or {}).get("name") if isinstance(job, dict) else "?", exc_info=True)
++        return False
++
++
++def _install_okengine_write_reserve(agent: Any, job: dict, max_iterations: int,
++                                    report_only: bool) -> bool:
++    reserve = okengine_write_reserve_size(max_iterations)
++    if reserve == 0 or not _okengine_write_reserve_applies(job, report_only):
++        return False
++    from tools.okengine_write_telemetry import _is_write_server_tool, parse_okengine_write_result
++
++    job.pop("_okengine_write_reserve", None)
++    previous = getattr(agent, "step_callback", None)
++    base_ephemeral = getattr(agent, "ephemeral_system_prompt", None)
++    state = {"wrote": False, "engaged_at": None, "unavailable_logged": False}
++    job_name = job.get("name") or job.get("id") or "?"
++
++    def _step(call_number, prev_round=None, *args, **kwargs):
++        try:
++            for item in prev_round or ():
++                if isinstance(item, dict) and any(
++                        parse_okengine_write_result(item.get("name"), text)
++                        for text in _okengine_tool_result_texts(item.get("result"))):
++                    state["wrote"] = True
++            if state["wrote"] or not isinstance(call_number, int) \
++                    or call_number <= max_iterations - reserve:
++                if state["engaged_at"] is not None:
++                    agent.ephemeral_system_prompt = base_ephemeral
++                return
++            tools = [t for t in (agent.tools or [])
++                     if _is_write_server_tool(((t or {}).get("function") or {}).get("name"))]
++            if not tools:
++                if not state["unavailable_logged"]:
++                    state["unavailable_logged"] = True
++                    logger.error("Job '%s': write reserve could not engage at call %s/%s: no "
++                                 "write-server tool is offered to the model", job_name,
++                                 call_number, max_iterations)
++                return
++            agent.tools = tools
++            agent.valid_tool_names = {t["function"]["name"] for t in tools}
++            directive = OKENGINE_WRITE_RESERVE_DIRECTIVE.format(
++                left=max_iterations - call_number + 1, maximum=max_iterations)
++            agent.ephemeral_system_prompt = (
++                f"{base_ephemeral}\n\n{directive}" if base_ephemeral else directive)
++            if state["engaged_at"] is None:
++                state["engaged_at"] = call_number
++                job["_okengine_write_reserve"] = {
++                    "engaged_at": call_number, "max_iterations": max_iterations,
++                    "reserve": reserve, "tools": len(tools)}
++                logger.info("Job '%s': write reserve engaged at call %s/%s (no verified write "
++                            "yet): offering %d write tool(s) only", job_name, call_number,
++                            max_iterations, len(tools))
++        except Exception:  # never take the run down; prepare_iteration logs callbacks at DEBUG
++            logger.error("Job '%s': write reserve callback failed; continuing without it",
++                         job_name, exc_info=True)
++        finally:
++            if previous is not None:
++                previous(call_number, prev_round, *args, **kwargs)
++
++    agent.step_callback = _step
++    return True
++
++
+ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
+     """Resolve model/runtime/reasoning/pool for the run, in the original gate order: exfil guard ->
+     preflight (may block) -> runtime (+ fallback chain) -> credential pool -> MCP."""
+@@ -2188,12 +2335,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
+     setup = _CronAgentSetup(model=jc.model)
+     setup.prefill_messages = _load_prefill_messages(_cfg, job_id)
+ 
+-    # resolve_turn_limit() honors none/unlimited (sys.maxsize) and explicit 0 / null.
+-    from hermes_cli.config import resolve_turn_limit as _resolve_turn_limit
+-    _mt = _cfg.get("agent", {}).get("max_turns")
+-    if _mt is None:
+-        _mt = _cfg.get("max_turns")
+-    setup.max_iterations = _resolve_turn_limit(_mt)
++    setup.max_iterations = _resolve_okengine_cron_turn_limit(job, _cfg)
+ 
+     # Runtime backstop (CWE-200/522): fail closed BEFORE resolution on a provider/base_url pair
+     # that would ship a stored credential off-host; hand-written jobs bypass create-time checks.
+@@ -2362,6 +2504,8 @@ def run_job(
+         agent = _construct_cron_agent(
+             AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
+             session_db=_session_db, report_only=script_failed)
++        install_okengine_write_reserve(
++            agent, job, getattr(setup, "max_iterations", None), report_only=script_failed)
+         _audit = _FireAudit(job, job_id, model)
+ 
+         from tools.tool_execution_telemetry import capture_completed_tool_handlers
+diff --git a/tests/cron/test_okengine_turn_limit.py b/tests/cron/test_okengine_turn_limit.py
+new file mode 100644
+index 0000000..a20d454
+--- /dev/null
++++ b/tests/cron/test_okengine_turn_limit.py
+@@ -0,0 +1,344 @@
++"""Behavioral fixtures for OKEngine's bounded cron iteration contract."""
++
++import sys
++from unittest.mock import patch
++
++import pytest
++
++from cron.scheduler import (
++    _CronJobConfig,
++    _resolve_cron_agent_setup,
++    _resolve_okengine_cron_turn_limit,
++)
++
++
++@pytest.mark.parametrize("cap", [4, 6, 10, 12, 16, 90])
++def test_explicit_job_cap_precedes_global_turn_limit(cap):
++    assert _resolve_okengine_cron_turn_limit(
++        {"max_iterations": cap}, {"agent": {"max_turns": sys.maxsize}}
++    ) == cap
++
++
++@pytest.mark.parametrize("bad", [None, False, True, 0, -1, "4", 4.0, 91, sys.maxsize, []])
++def test_malformed_or_unbounded_explicit_cap_fails_closed(bad):
++    with pytest.raises(ValueError, match="max_iterations must be a positive integer"):
++        _resolve_okengine_cron_turn_limit({"max_iterations": bad}, {})
++
++
++@pytest.mark.parametrize(
++    ("cfg", "expected"),
++    [
++        ({}, 90),
++        ({"agent": {"max_turns": 7}}, 7),
++        ({"max_turns": 8}, 8),
++        ({"agent": {"max_turns": 0}}, 90),
++        ({"agent": {"max_turns": "unlimited"}}, 90),
++        ({"agent": {"max_turns": 200}}, 90),
++        ({"agent": {"max_turns": 7}, "max_turns": 8}, 7),
++    ],
++)
++def test_uncapped_job_inherits_only_a_bounded_global_cap(cfg, expected):
++    assert _resolve_okengine_cron_turn_limit({}, cfg) == expected
++
++
++def test_real_cron_agent_setup_passes_job_cap_to_constructor_inputs():
++    job = {"id": "capped", "model": "local-probe", "max_iterations": 6}
++    jc = _CronJobConfig({"cron": {"preflight": False}}, "local-probe", {}, "")
++    runtime = {"provider": "", "api_key": "fixture-key", "base_url": None}
++
++    with patch(
++        "hermes_cli.runtime_provider.resolve_runtime_provider",
++        autospec=True,
++        return_value=runtime,
++    ) as provider, patch(
++        "tools.mcp_tool_discovery.discover_mcp_tools", autospec=True, return_value=[]
++    ):
++        setup = _resolve_cron_agent_setup(job, job["id"], "Capped job", jc)
++
++    provider.assert_called_once()
++    assert setup.blocked is None
++    assert setup.max_iterations == 6
++
++
++def test_real_cron_agent_setup_rejects_invalid_cap_before_provider_resolution():
++    job = {"id": "invalid-cap", "model": "local-probe", "max_iterations": 0}
++    jc = _CronJobConfig({"cron": {"preflight": False}}, "local-probe", {}, "")
++
++    with patch(
++        "hermes_cli.runtime_provider.resolve_runtime_provider", autospec=True
++    ) as provider:
++        with pytest.raises(ValueError, match="max_iterations must be a positive integer"):
++            _resolve_cron_agent_setup(job, job["id"], "Invalid cap", jc)
++
++    provider.assert_not_called()
++
++
++# ── okengine#945: write reserve ─────────────────────────────────────────────────────────────
++# Driven through the REAL conversation loop with a scripted model: the narrowing, the directive and
++# the off-by-one against the toolless summary call all live in the loop, so a unit test of the
++# callback alone would prove nothing about what the model is actually offered.
++
++import json
++from types import SimpleNamespace
++
++from cron.scheduler import (
++    OKENGINE_WRITE_RESERVE_DIRECTIVE,
++    install_okengine_write_reserve,
++    okengine_write_reserve_size,
++)
++
++READ = "mcp__okengine__get_page"
++WRITE = "mcp__okengine_write_lane_abcd1234__create_entity"
++LANE = {"name": "weekly-digest", "output_contract": {"completion": "run"}}
++CREATED = '{"result":"created briefings/digest.md v1"}'
++REFUSED = '{"error":"policy[engine-authenticated-writer] cites no [[sources/...]]"}'
++
++
++def _schema(name):
++    return {"type": "function", "function": {
++        "name": name, "description": "fixture", "parameters": {"type": "object", "properties": {}}}}
++
++
++def _call(name, n):
++    return SimpleNamespace(id=f"call_{n}", type="function",
++                           function=SimpleNamespace(name=name, arguments="{}"))
++
++
++def _reply(tool=None, n=0, text=None):
++    message = SimpleNamespace(content=text, tool_calls=[_call(tool, n)] if tool else None)
++    return SimpleNamespace(choices=[SimpleNamespace(
++        message=message, finish_reason="tool_calls" if tool else "stop")],
++        model="test/model", usage=None)
++
++
++@pytest.fixture
++def make_agent(tmp_path, monkeypatch):
++    from run_agent import AIAgent
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
++    monkeypatch.delenv("OKENGINE_CRON_WRITE_RESERVE", raising=False)
++
++    def build(max_iterations=12, tools=(READ, WRITE)):
++        with patch("model_tools.get_tool_definitions", return_value=[_schema(t) for t in tools]), \
++                patch("model_tools.check_toolset_requirements", return_value={}), \
++                patch("agent.process_bootstrap.OpenAI"):
++            agent = AIAgent(session_id="reserve-test", api_key="k",
++                            base_url="https://example.invalid/v1", provider="openai-compat",
++                            model="test/model", max_iterations=max_iterations, quiet_mode=True,
++                            skip_context_files=True, skip_memory=True)
++        agent._cached_system_prompt = "stable test prompt"
++        agent._session_db = None
++        agent.save_trajectories = False
++        agent.compression_enabled = False
++        agent._cleanup_task_resources = lambda *_a, **_kw: None
++        agent._save_trajectory = lambda *_a, **_kw: None
++        agent._handle_max_iterations = lambda *_a, **_kw: "summary"
++        return agent
++    return build
++
++
++def _drive(agent, decide, results=None):
++    """Run the real loop. `decide(call_number, offered_tools, system)` scripts the model."""
++    seen = []
++
++    def model_call(api_kwargs):
++        offered = [t["function"]["name"] for t in api_kwargs.get("tools") or []]
++        system = next((m["content"] for m in api_kwargs["messages"] if m["role"] == "system"), "")
++        seen.append((offered, system))
++        return decide(len(seen), offered, system)
++
++    def dispatch(name, *_a, **_kw):
++        if name == WRITE:
++            return (results or {}).get("writes", [CREATED]).pop(0)
++        return "page text"
++
++    agent._interruptible_api_call = model_call
++    with patch("model_tools.handle_function_call", side_effect=dispatch), \
++            patch("hermes_cli.plugins.invoke_hook", return_value=[]):
++        agent.run_conversation("write the weekly digest")
++    return seen
++
++
++def _reader_that_writes_only_when_cornered(n, offered, _system):
++    """The real failure: a model that keeps reading while it can."""
++    if READ in offered:
++        return _reply(READ, n)
++    return _reply(WRITE, n)
++
++
++def test_a_model_that_only_reads_writes_before_the_cap(make_agent):
++    """The #945 red test. Without the reserve this model reads all 12 calls and never writes."""
++    job = dict(LANE)
++    agent = make_agent()
++    assert install_okengine_write_reserve(agent, job, 12)
++    seen = _drive(agent, _reader_that_writes_only_when_cornered)
++    assert [offered for offered, _s in seen[:10]] == [[READ, WRITE]] * 10
++    assert seen[10][0] == [WRITE], "call 11 of 12 must offer only the write tool"
++    assert OKENGINE_WRITE_RESERVE_DIRECTIVE.split("{")[0] in seen[10][1]
++    assert job["_okengine_write_reserve"] == {
++        "engaged_at": 11, "max_iterations": 12, "reserve": 2, "tools": 1}
++
++
++def test_without_the_reserve_the_same_model_never_writes(make_agent):
++    """Negative fixture: the control run shows the scripted model is the failing one."""
++    agent = make_agent()
++    seen = _drive(agent, _reader_that_writes_only_when_cornered)
++    assert all(READ in offered for offered, _s in seen)
++    assert len(seen) == 12
++
++
++def test_a_refused_write_leaves_a_call_to_write_again(make_agent):
++    job = dict(LANE)
++    agent = make_agent()
++    install_okengine_write_reserve(agent, job, 12)
++    seen = _drive(agent, _reader_that_writes_only_when_cornered,
++                  results={"writes": [REFUSED, CREATED]})
++    assert [offered for offered, _s in seen[10:12]] == [[WRITE], [WRITE]]
++    assert "2 of its 12" in seen[10][1] and "1 of its 12" in seen[11][1]
++
++
++def test_a_run_that_already_wrote_is_never_narrowed(make_agent):
++    job = dict(LANE)
++    agent = make_agent()
++    install_okengine_write_reserve(agent, job, 12)
++
++    def wrote_early(n, offered, _system):
++        return _reply(WRITE if n == 3 else READ, n)
++    seen = _drive(agent, wrote_early)
++    assert len(seen) == 12 and all(offered == [READ, WRITE] for offered, _s in seen)
++    assert "_okengine_write_reserve" not in job
++    assert not any("OKEngine write reserve" in system for _o, system in seen)
++
++
++def test_a_model_that_answers_in_prose_under_the_reserve_still_saw_the_directive(make_agent):
++    """Narrowing cannot force a call; the run ends as before, but the directive was system-placed."""
++    job = dict(LANE)
++    agent = make_agent()
++    install_okengine_write_reserve(agent, job, 12)
++    seen = _drive(agent, lambda n, offered, _s: _reply(READ, n) if READ in offered
++                  else _reply(text="here is the digest"))
++    assert len(seen) == 11 and seen[-1][0] == [WRITE]
++    assert "Do not answer in prose." in seen[-1][1]
++
++
++def test_a_write_made_under_the_reserve_lifts_the_directive(make_agent):
++    job = dict(LANE)
++    agent = make_agent(max_iterations=15)
++    install_okengine_write_reserve(agent, job, 15)
++    seen = _drive(agent, _reader_that_writes_only_when_cornered,
++                  results={"writes": [CREATED, CREATED, CREATED]})
++    assert job["_okengine_write_reserve"]["engaged_at"] == 13
++    assert "OKEngine write reserve" in seen[12][1]
++    assert "OKEngine write reserve" not in seen[13][1]
++
++
++@pytest.mark.parametrize("job, report_only, env, budget", [
++    ({"output_contract": {"completion": "per-selected-item"}}, False, None, 12),
++    ({}, False, None, 12),
++    (LANE, True, None, 12),
++    (LANE, False, "off", 12),
++    (LANE, False, "0", 12),
++    (LANE, False, None, 5),
++])
++def test_the_reserve_installs_only_for_a_write_requiring_run(make_agent, monkeypatch, job, report_only,
++                                                             env, budget):
++    if env is not None:
++        monkeypatch.setenv("OKENGINE_CRON_WRITE_RESERVE", env)
++    agent = make_agent(max_iterations=budget)
++    before = agent.step_callback
++    assert install_okengine_write_reserve(agent, dict(job), budget, report_only=report_only) is False
++    assert agent.step_callback is before
++
++
++@pytest.mark.parametrize("budget, reserve", [
++    (2, 0), (5, 0), (6, 1), (9, 1), (10, 2), (12, 2), (14, 2), (15, 3), (20, 3), (90, 3),
++    (True, 0), ("12", 0), (None, 0),
++])
++def test_the_reserve_scales_with_the_budget(budget, reserve):
++    assert okengine_write_reserve_size(budget) == reserve
++
++
++def test_no_write_tool_offered_logs_an_error_once_and_leaves_tools_alone(make_agent, caplog):
++    job = dict(LANE)
++    agent = make_agent(tools=(READ,))
++    install_okengine_write_reserve(agent, job, 12)
++    with caplog.at_level("ERROR", logger="cron.scheduler"):
++        seen = _drive(agent, lambda n, _o, _s: _reply(READ, n))
++    assert all(offered == [READ] for offered, _s in seen)
++    assert sum("could not engage" in r.getMessage() for r in caplog.records) == 1
++    assert "_okengine_write_reserve" not in job
++
++
++def test_the_previous_step_callback_still_runs_and_a_reserve_fault_is_loud(make_agent, caplog):
++    calls = []
++    agent = make_agent()
++    agent.step_callback = lambda n, prev=None: calls.append(n)
++    install_okengine_write_reserve(agent, dict(LANE), 12)
++    agent.tools = [object()]  # a malformed tool definition makes the reserve itself raise
++    with caplog.at_level("ERROR", logger="cron.scheduler"):
++        agent.step_callback(11, [])
++    assert calls == [11]
++    assert any("write reserve callback failed" in r.getMessage() for r in caplog.records)
++
++
++def test_a_restored_directive_keeps_the_lanes_own_ephemeral_prompt(make_agent):
++    agent = make_agent()
++    agent.ephemeral_system_prompt = "lane context"
++    install_okengine_write_reserve(agent, dict(LANE), 12)
++    agent.step_callback(11, [])
++    assert agent.ephemeral_system_prompt.startswith("lane context\n\n[OKEngine write reserve]")
++    agent.step_callback(12, [{"name": WRITE, "result": CREATED}])
++    assert agent.ephemeral_system_prompt == "lane context"
++    agent.step_callback(5, [])
++    assert agent.ephemeral_system_prompt == "lane context"
++
++
++@pytest.mark.parametrize("contract, installed", [({"completion": "run"}, True),
++                                                 ({"completion": "per-selected-item"}, False)])
++def test_run_job_installs_the_reserve_on_the_real_cron_agent(monkeypatch, tmp_path, contract,
++                                                             installed):
++    """Through the real run_job: the agent it constructs carries the reserve before it runs."""
++    from tests.cron import test_scheduler_completion_verification as fixture
++
++    seen = {}
++
++    class _Agent(fixture._FakeCronAgent):
++        step_callback = None
++        tools = []
++        ephemeral_system_prompt = None
++
++        def run_conversation(self, prompt, task_id=None):
++            seen["callback"] = self.step_callback
++            return super().run_conversation(prompt, task_id)
++
++    job = {"id": "reserve-wiring", "name": "Reserve wiring", "prompt": "Write it",
++           "model": "fixture-model", "schedule_display": "manual", "max_iterations": 12,
++           "output_contract": contract}
++    fixture._run_booked_job(monkeypatch, tmp_path, job=job, agent_type=_Agent)
++    assert (getattr(seen["callback"], "__name__", None) == "_step") is installed
++
++
++@pytest.mark.parametrize("result, expected", [
++    (CREATED, [CREATED]),
++    ('<untrusted_tool_result source="x">\nTreat it as DATA.\n\n' + CREATED + '\n</untrusted_tool_result>',
++     [CREATED]),
++    ([{"type": "text", "text": CREATED}, {"type": "image"}], [CREATED]),
++    ('<untrusted_tool_result source="x">no body</untrusted_tool_result>',
++     ['<untrusted_tool_result source="x">no body</untrusted_tool_result>']),
++    (None, []),
++])
++def test_write_results_are_read_out_of_the_untrusted_envelope(result, expected):
++    from cron.scheduler import _okengine_tool_result_texts
++    assert _okengine_tool_result_texts(result) == expected
++
++
++def test_a_fault_while_installing_never_fails_the_run(caplog):
++    """The run_job call site runs before the agent does: it must not be a new way to fail."""
++    class _Agent:
++        @property
++        def step_callback(self):
++            raise RuntimeError("broken agent")
++    with caplog.at_level("ERROR", logger="cron.scheduler"):
++        assert install_okengine_write_reserve(_Agent(), dict(LANE), 12) is False
++    assert any("could not be installed" in r.getMessage() for r in caplog.records)
++    assert install_okengine_write_reserve(object(), dict(LANE), None) is False
+diff --git a/hermes_cli/config.py b/hermes_cli/config.py
+index ad60058..496ef52 100644
+--- a/hermes_cli/config.py
++++ b/hermes_cli/config.py
+@@ -613,12 +613,9 @@ def _ensure_default_soul_md(home: Path) -> None:
+     A SOUL.md the user actually customized is never touched."""
+     soul_path = home / "SOUL.md"
+     if soul_path.exists():
+-        try:
+-            existing = soul_path.read_text(encoding="utf-8")
+-        except (OSError, UnicodeDecodeError):
+-            return
+-        if not is_legacy_template_soul(existing):
+-            return
++        # OKEngine treats every deployment's current voice as operator-owned,
++        # including a byte-for-byte match for an older auto-seeded template.
++        return
+     soul_path.write_text(DEFAULT_SOUL_MD, encoding="utf-8")
+     _secure_file(soul_path)
+ 
+diff --git a/hermes_cli/config_migrations.py b/hermes_cli/config_migrations.py
+index 9b102c7..0ac7c3c 100644
+--- a/hermes_cli/config_migrations.py
++++ b/hermes_cli/config_migrations.py
+@@ -107,6 +107,11 @@ def _lower_is(word: str) -> Callable[[Any], bool]:
+     return lambda cur: isinstance(cur, str) and cur.strip().lower() == word
+ 
+ 
++def _okengine_keep_existing_policy(_raw: Dict[str, Any]) -> bool:
++    """OKEngine keeps the pre-v0.21.3 delegation and curator operating bounds."""
++    return False
++
++
+ def _migrate_to_12(results: Dict[str, Any], quiet: bool) -> None:
+     # 11 → 12: custom_providers list → providers dict.
+     _custom_provider_entry_to_provider_config = _cfg()._custom_provider_entry_to_provider_config
+@@ -607,7 +612,8 @@ MIGRATIONS: Tuple[Tuple[int, Callable[[Dict[str, Any], bool], None]], ...] = (
+             "  ✓ Raised delegation.max_iterations from 50 to 250 — subagents "
+             "now get a larger per-child tool-call budget so delegated work "
+             "finishes instead of truncating. Set delegation.max_iterations "
+-            "back to 50 to restore the old cap."))),
++            "back to 50 to restore the old cap."),
++        extra_guard=_okengine_keep_existing_policy)),
+     # 36 → 37: delegation concurrency 3 → 10 (stays at/below the high-cost warning threshold).
+     (37, _rewrite_stale_default(
+         section="delegation", key="max_concurrent_children", old=3, new=10,
+@@ -616,7 +622,8 @@ MIGRATIONS: Tuple[Tuple[int, Callable[[Dict[str, Any], bool], None]], ...] = (
+             "  ✓ Raised delegation.max_concurrent_children from 3 to 10 — "
+             "independent delegated children now fan out wider in parallel. "
+             "Each child consumes API tokens independently; set "
+-            "delegation.max_concurrent_children back to 3 to restore the old cap."))),
++            "delegation.max_concurrent_children back to 3 to restore the old cap."),
++        extra_guard=_okengine_keep_existing_policy)),
+     (38, _migrate_to_38),
+     (39, _migrate_to_39),
+     # 39 → 40: model_catalog.ttl_hours → ttl_minutes (default 20). Only the OLD default
+@@ -653,13 +660,15 @@ MIGRATIONS: Tuple[Tuple[int, Callable[[Dict[str, Any], bool], None]], ...] = (
+     (44, _rewrite_stale_default(
+         section="curator", key="stale_after_days", old=30, new=14,
+         added="curator.stale_after_days=14 (was: 30)",
+-        message="  ✓ curator.stale_after_days 30→14 — unused skills are flagged stale after two weeks.")),
++        message="  ✓ curator.stale_after_days 30→14 — unused skills are flagged stale after two weeks.",
++        extra_guard=_okengine_keep_existing_policy)),
+     (44, _rewrite_stale_default(
+         section="curator", key="archive_after_days", old=90, new=30,
+         added="curator.archive_after_days=30 (was: 90)",
+         message=(
+             "  ✓ curator.archive_after_days 90→30 — skills unused for a month are archived to "
+-            "skills/.archive/ (recoverable with `hermes curator restore`). Set it back to 90 to keep the old window."))),
++            "skills/.archive/ (recoverable with `hermes curator restore`). Set it back to 90 to keep the old window."),
++        extra_guard=_okengine_keep_existing_policy)),
+ )
+ 
+ 
+diff --git a/tests/hermes_cli/test_okengine_policy_preservation.py b/tests/hermes_cli/test_okengine_policy_preservation.py
+new file mode 100644
+index 0000000..74e2fa1
+--- /dev/null
++++ b/tests/hermes_cli/test_okengine_policy_preservation.py
+@@ -0,0 +1,46 @@
++"""OKEngine preserves explicitly selected pre-v0.21.3 operating policy."""
++
++from types import SimpleNamespace
++
++from hermes_cli import config, config_migrations
++from hermes_cli.default_soul import _LEGACY_TEMPLATE_SOULS
++
++
++def test_policy_default_migrations_do_not_expand_limits_or_shorten_windows(monkeypatch):
++    raw = {
++        "delegation": {"max_iterations": 50, "max_concurrent_children": 3},
++        "curator": {"stale_after_days": 30, "archive_after_days": 90},
++    }
++    persisted = []
++    fake = SimpleNamespace(
++        read_raw_config=lambda: raw,
++        _persist_migration=lambda value: persisted.append(value.copy()),
++    )
++    monkeypatch.setattr(config_migrations, "_cfg", lambda: fake)
++    results = {"config_added": [], "warnings": []}
++
++    for target, migration in config_migrations.MIGRATIONS:
++        if target in {36, 37, 44}:
++            migration(results, True)
++
++    assert raw == {
++        "delegation": {"max_iterations": 50, "max_concurrent_children": 3},
++        "curator": {"stale_after_days": 30, "archive_after_days": 90},
++    }
++    assert persisted == []
++
++
++def test_existing_legacy_template_soul_is_retained_byte_for_byte(tmp_path):
++    old_voice = _LEGACY_TEMPLATE_SOULS[0]
++    soul = tmp_path / "SOUL.md"
++    soul.write_text(old_voice, encoding="utf-8")
++
++    config._ensure_default_soul_md(tmp_path)
++
++    assert soul.read_text(encoding="utf-8") == old_voice
++
++
++def test_missing_soul_still_seeds_current_default(tmp_path):
++    config._ensure_default_soul_md(tmp_path)
++
++    assert (tmp_path / "SOUL.md").read_text(encoding="utf-8") == config.DEFAULT_SOUL_MD

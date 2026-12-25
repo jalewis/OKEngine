@@ -1,0 +1,12 @@
+# Reviewed false positives in HISTORY only (release checklist §3, v0.15.33). Each fingerprint pins
+# one commit + file + line, so a new occurrence is still reported. The current tree does not carry
+# these lines, and the public snapshot is history-free.
+# - test_chart_wiring.py:408 at 673461f6: a repeated hex test-fixture token.
+# - ensure-runtime.sh:53 and test_ensure_runtime.py:699 at 00c27675: the example
+#   `OKENGINE_MCP_TOKEN=abc...` in comments describing the .env newline bug.
+# - .gitleaksignore:4 at d755529b: this file's own first comment, which quoted a counting-order hex
+#   test fixture (found by the v0.16.3 scan).
+673461f64a5bfd16a5bf6b587fafc95bc1acc841:tests/test_chart_wiring.py:generic-api-key:408
+00c27675d2fb218991d155e3ed3e6b2e2cf874a8:scripts/ensure-runtime.sh:generic-api-key:53
+00c27675d2fb218991d155e3ed3e6b2e2cf874a8:tests/test_ensure_runtime.py:generic-api-key:699
+d755529bda63813d901587f162384ec9f7697455:.gitleaksignore:generic-api-key:4

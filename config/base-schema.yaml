@@ -1,0 +1,238 @@
+# OKEngine base schema — the engine-owned universal layer merged UNDER every
+# pack's schema.yaml (see scripts/cron/schema_lib.merged_schema). Packs declare
+# only their domain types on top; universal requirements live here. Packs may
+# opt into strict_types, but cannot loosen a stricter base/composed host.
+version: 1
+
+okf:
+  required: [type, id]    # universal MUSTs on every page — `id` promoted from WARN to MUST
+                          # after the P1 id backfill stamped every page (RFC composable-okpacks §5a)
+  should:   []            # WARN tier — empty now that `id` is required
+
+strict_types: false       # open by default; a pack may monotonically opt into true
+
+# Universal fields every page MAY carry. Informational only — undeclared extras
+# always pass through (the format is open/extensible); this list documents the
+# interoperability surface. `id` is the immutable, type-independent identity
+# (RFC composable-okpacks §5a): an authority id (<authority>:<localid>) when the
+# owning type declares id_authority, else a slug minted once at creation.
+common_optional:
+  - id
+  - title
+  - description
+  - status
+  - created
+  - updated
+  - version
+  - created_by
+  - last_modified_by
+  - needs_review
+  - review_state
+  - review_id
+  - reviewed_by
+  - reviewed_on
+  - reviewed_at
+  - reviewed_version
+  - review_method
+  - review_policy
+  - authority
+  - authority_source_url
+  - authority_verified_fields
+  - confidence
+  - estimative_probability # likelihood of a proposition; distinct from confidence in the judgment
+  - tags
+  - aliases          # alternate/legacy ids — the id resolver consults these
+  - rejected_aliases # names a review removed from `aliases`; no writer may re-add them
+  - actor_identity_validated # governed actor admission passed source-grounded entity-class proof
+  - maintained_by    # provenance: packs that maintain the page (composition)
+  - discovered_by    # provenance: where the knowledge was first attributed
+  # Cross-cutting OPTIONAL fields (okengine#90 P2) — universally useful, validated by the base
+  # enums below, extended by packs. Optional everywhere → composition-safe (never rejects another
+  # pack's page). A pack that wants one PRESENT enforces it in its ingest workflow, not the gate.
+  - tlp              # data-sharing/handling marker (FIRST.org Traffic Light Protocol — cross-domain)
+  - sensitivity      # generic confidentiality marker (alt to tlp)
+  - source_kind      # what kind of source (paper / post / release / …)
+  - publisher        # source publisher / outlet
+  # Ingest provenance (okengine#194) — stamped by feed/API ingest lanes and CARRIED verbatim by the
+  # raw->wiki compile (select_raw_batch PROVENANCE_KEYS, cross-checked by test_select_raw_batch).
+  # Without these the compile agent treated them as unknown fields and dropped them, so a vault
+  # could not be filtered/attributed by ingest source.
+  - source_feed      # which feed/API the item arrived from
+  - source_channel   # ingest channel kind (feed / api / manual / …)
+  - matched_query    # the watch/search query that surfaced the item
+  - watch_lane       # which ingest lane pulled it
+  - quality_score    # ingest-time quality/relevance score (scheme is the ingester's)
+  - reliability      # source-channel reliability (the grading SCHEME is a pack enum)
+  - credibility      # claim credibility (scheme is a pack enum)
+  - severity         # finding / issue severity
+
+# Base value vocabularies for the cross-cutting fields. Marked `extensible` so a pack ADDS its
+# domain values (the extensible-enum grammar) rather than re-declaring the enum. TLP ships its full
+# standard set (not extensible — it IS the standard).
+enums:
+  tlp:        [CLEAR, GREEN, AMBER, "AMBER+STRICT", RED]
+  # `reference-data` is an API-imported reference ROW (an ATT&CK technique, a KEV entry, a CVE
+  # record) rather than a piece of reporting: no raw capture, no publisher, no date of its own —
+  # it exists because a machine mirrored an authority. It belongs in the BASE vocabulary because
+  # engine lanes already branch on it: `repair_raw_backlinks` excludes it by construction ("no raw
+  # capture at all, so a missing `raw:` there is correct rather than a gap"). An engine that reads
+  # a value no engine schema declares has a dead field on one side and a conformance violation on
+  # the other — on a pack that re-declares source_kind CLOSED, all 6,481 such pages on one live
+  # vault were values the write path would have rejected (okengine#595). Pinned by
+  # tests/test_source_kind_vocabulary_contract.py.
+  source_kind: [paper, post, release, news, report, reference-data]
+  severity:    [info, low, medium, high, critical]
+  # ODNI ICD 203 estimative language, ordered from least to most likely. These labels express the
+  # assessed probability of a proposition; they do NOT express evidence quality or analytic
+  # confidence. Probability bands: 01-05, 05-20, 20-45, 45-55, 55-80, 80-95, and 95-99 percent.
+  estimative_probability:
+    [almost-no-chance, very-unlikely, unlikely, roughly-even-chance, likely, very-likely,
+     almost-certain]
+
+field_enums:
+  tlp:         {enum: tlp}
+  source_kind: {enum: source_kind, extensible: true}
+  severity:    {enum: severity, extensible: true}
+  estimative_probability: {enum: estimative_probability}
+
+# Safe, meaning-preserving spellings from ICD 203's paired vocabulary. Deliberately absent:
+# ambiguous prose (`possible`, `medium`, `maybe`) and bare percentages. The write boundary only
+# canonicalises an explicit alias; it never infers a stronger proposition from loose language.
+value_aliases:
+  estimative_probability:
+    almost no chance: almost-no-chance
+    remote: almost-no-chance
+    highly improbable: very-unlikely
+    highly-improbable: very-unlikely
+    very unlikely: very-unlikely
+    improbable: unlikely
+    roughly even chance: roughly-even-chance
+    roughly even odds: roughly-even-chance
+    roughly-even-odds: roughly-even-chance
+    probable: likely
+    highly probable: very-likely
+    highly-probable: very-likely
+    very likely: very-likely
+    nearly certain: almost-certain
+    nearly-certain: almost-certain
+    almost certain: almost-certain
+    almost-certainly: almost-certain
+
+# Declared frontmatter field SHAPES — the enforced write path coerces/validates each field to its
+# declared shape at the single write chokepoint, so an agent that authors the wrong shape can't land
+# a page that crashes a downstream lane (generalizes the ad-hoc list coercion of okengine#196). Today:
+#   list  — a scalar string is split (on commas) into a list, so a list-consuming lane never sees a
+#           bare `aliases: A, B`. A comma inside brackets, a date or a number is not a delimiter
+#           (`okengine.list_scalars`, okengine#1005). An unlisted field is free-form (unchanged).
+#   prose-list — a list whose items are sentences (an assessment's `assumptions`): a scalar string
+#           becomes ONE item and is never split, because its commas belong to the sentence.
+#   int   — a machine-owned COUNT. A digit-string coerces to int; anything else REJECTS the write
+#           with the field named, so an agent that misreads the field name semantically (live
+#           incident: `recent_reports:` hand-set to a LIST of source paths, which then topped the
+#           cockpit's Most-active sort) gets an actionable error instead of poisoning dashboards.
+# Field ITEM contracts (okengine#211) — per-key rules for LIST-OF-DICT fields, enforced at the
+# write path like field_shapes. Grammar (declare under `field_items:` here, in a pack schema, or
+# in an extension schema fragment — one owner per field, duplicates are a compose FAIL):
+#   field_items:
+#     evidence:
+#       _item: {shape: dict, required: [direction, source]} # optional strict object contract
+#       direction: {enum: [reinforces, contradicts, partial, neutral]}  # inline, or a NAME into `enums:`
+#       confidence_before: {shape: number}    # numeric-string coerces; anything else rejects
+#       date: {shape: date}                   # ISO YYYY-MM-DD (bare YAML dates pass)
+#       source: {shape: str}
+#       deception_possible: {shape: bool}
+#       alternatives: {shape: list}
+#       context: {shape: dict}
+# Out-of-enum / wrong-shape item values REJECT the write with the exact location named — the
+# vocabulary a consumer buckets on is enforced at the boundary, never in prompts or synonym maps.
+# `_item` is opt-in: legacy item contracts remain permissive about scalar items and missing keys;
+# strict contracts can require every item be an object with specified non-empty keys.
+# The `evidence` declaration itself ships with the predictions extension (okengine#217).
+
+# Packs EXTEND this for their domain fields (a pack key wins on conflict), same as `field_enums`.
+field_shapes:
+  aliases:       list   # alternate names/ids (id resolver + normalize-bare-name-links consume as list)
+  rejected_aliases: list # review-removed names; the write path + importers honor it (TAA#48)
+  tags:          list
+  maintained_by: list   # provenance: packs that maintain the page (composition)
+  discovered_by: list   # provenance: where the knowledge was first attributed
+  authority_verified_fields: list
+  sources:       list   # primary citations — the ref_fields rule + grounding/staleness graph read
+                        # these as a list; a scalar `sources: a, b` must split, not land as one blob
+                        # (okengine#196's coercion forgot the very field it was for — invariant-audit)
+  see_also:      list   # related-page refs (concepts/entities a page maps to)
+  related:       list
+  refs:          list
+  basis:         list   # supporting refs on inference/lacuna pages
+  recent_reports: int   # computed activity metric (a pack metrics lane stamps the count) —
+                        # agents must not hand-author it; a non-int write REJECTS
+  total_mentions: int   # computed mention count — same contract as recent_reports
+
+# ── Core OKF structure (engine-owned) — okengine#90 P2 ──────────────────────
+# The universal knowledge-graph spine. ENGINE-owned so it is NOT re-declared per pack, which lets
+# multiple packs compose into ONE shared graph (entities/sources/concepts/…) without ownership
+# collisions. A pack OWNS only its DOMAIN types (its entity types: model/lab, vulnerability/…);
+# it does NOT re-declare these. To add domain fields to a core type, a pack uses the `extends`
+# grammar (all core types are `extensible: true`) — see docs/core-types-and-extensions.md.
+#
+# Merge semantics: these are DEFAULTS — a pack that still declares one of these types/namespaces
+# overrides the core copy (so existing single-pack deploys are unchanged); a pack that omits it
+# inherits the core copy.
+types:
+  source:     {required: [type, published], extensible: true}                # a paper / post / feed item
+  concept:    {required: [type], extensible: true}                           # a cross-cutting pattern / theme
+  prediction: {required: [type, status, confidence, subject, resolves_by], extensible: true}
+  finding:    {required: [type, status], extensible: true}                   # human-authored
+  dashboard:  {required: [type, title], extensible: true}                    # generated view / index
+  briefing:   {required: [type, title, published], extensible: true}         # daily/weekly synthesized brief
+  trend:      {required: [type, title, period, direction], extensible: true} # dated, directional shift
+
+partitioning:
+  reshard_over: 500
+  namespaces:
+    entities:    {strategy: by-letter, reshard_by: second-letter}
+    sources:     {strategy: by-date, date_field: published, reshard_by: day}
+    concepts:    {strategy: by-letter, reshard_by: second-letter}
+    predictions: {strategy: flat}
+    findings:    {strategy: flat}
+    briefings:   {strategy: flat}
+    trends:      {strategy: flat}
+
+tier:
+  hot_days: 30
+  warm_days: 365
+  namespaces:
+    sources:     {date_field: published, from_path: true}
+    entities:    {date_field: updated}
+    concepts:    {date_field: updated}
+    predictions: {date_field: resolves_by, status_field: status, open_values: [open, active], open_floor: hot}
+    findings:    {date_field: updated}
+    briefings:   {date_field: published}
+    trends:      {date_field: updated}
+
+# Conformance rules — mechanically-checkable CONTENT rules BEYOND field presence/type (those are
+# `types`/`okf`). The conformance audit (scripts/cron/conformance_audit.py) checks EXISTING pages
+# against these and writes wiki/dashboards/conformance.md; the write-guard will enforce them going
+# forward (okengine#158 P2). One source of truth, so a rule can't be enforced-but-unaudited.
+# A pack EXTENDS `rules` with its own (composed, additive). Rule kinds:
+#   ref_fields  — entries of the named frontmatter LIST fields must be page-paths (contain '/' or
+#                 end .md), not prose; a prose entry links nothing (no backlink / graph edge).
+#   nonempty_fields — the named frontmatter fields must be present AND non-empty (scalar
+#                 non-blank, list with >=1 entry) on pages of the rule's `type`. The capture
+#                 lane (feed_fetch raw landing) admits-with-flags BY DESIGN and bypasses the
+#                 write guard, so schema-required fields can land blank (e.g. `published:` on
+#                 a dateless feed item); this rule is the audit flag for that lane.
+# severity: fix (retroactively remediable) | forward-only (can't fabricate the past, informational).
+conformance:
+  rules:
+    - id: source-refs-are-pages
+      kind: ref_fields
+      fields: [sources]
+      severity: fix
+      remediation: "relink-prose-sources (deterministic, unique slug match) + entity-backfill (LLM) for the rest; ambiguous prose left flagged"
+    - id: source-metadata-complete
+      kind: nonempty_fields
+      type: source
+      fields: [published]
+      severity: fix
+      remediation: "enrich_raw_years / date recovery from url+body where derivable; the rest are operator triage — a source page with no published date breaks by-date sharding and staleness math"

@@ -1,0 +1,9 @@
+{
+  "_comment": "Trimmed fixture of Hermes v1.0.7 pm/lock.json: the node version build-engine-image.sh floors.",
+  "packages": {
+    "node": {
+      "version": "26.15.1"
+    }
+  },
+  "schema": 1
+}

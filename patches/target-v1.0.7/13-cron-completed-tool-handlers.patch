@@ -1,0 +1,700 @@
+diff --git a/agent/inline_tool_executors.py b/agent/inline_tool_executors.py
+index 1343bc44e9713a898885302063a5d8b71e9fdfa3..63efd911b41741a6b6079f726ec57493a9ca8f04 100644
+--- a/agent/inline_tool_executors.py
++++ b/agent/inline_tool_executors.py
+@@ -412,8 +412,10 @@ def _coerced(name: str, executor: InlineToolExecutor) -> InlineToolExecutor:
+         from tools.context import hosted_tool_refusal
+         if refusal := hosted_tool_refusal(name):  # the table is an execution primitive: same allowlist
+             return json.dumps({"error": refusal}, ensure_ascii=False)
++        from tools.tool_execution_telemetry import recording_handler  # OKEngine 13: count returns only
+         return call_with_arg_checks(
+-            registry.get_entry(name), coerce_tool_args(name, args), lambda checked: executor(agent, checked, ctx))
++            registry.get_entry(name), coerce_tool_args(name, args),
++            recording_handler(name, lambda checked: executor(agent, checked, ctx)))
+     return _exec
+ 
+ 
+@@ -436,10 +438,15 @@ def resolve_invoke_tool_executor(agent, function_name: str) -> Optional[InlineTo
+     if function_name in INVOKE_TOOL_PRE_MEMORY_MANAGER_NAMES:
+         return INLINE_TOOL_EXECUTORS[function_name]
+     if is_memory_provider_tool(agent, function_name):
+-        return lambda agent, args, ctx: agent._memory_manager.handle_tool_call(
+-            function_name, args,
+-            caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
+-        )
++        def _memory_provider_tool(agent, args, ctx):
++            result = agent._memory_manager.handle_tool_call(
++                function_name, args,
++                caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
++            )
++            from tools.tool_execution_telemetry import record_completed_tool_handler  # OKEngine 13
++            record_completed_tool_handler(function_name)
++            return result
++        return _memory_provider_tool
+     if function_name == "message_agent":
+         return None
+     return INLINE_TOOL_EXECUTORS.get(function_name)
+diff --git a/agent/tool_executor.py b/agent/tool_executor.py
+index e94cc397f6688253036b3d2935c7e59bc5f405b1..a68bbef1d9791d1382107b3b8a5ec93f5693655e 100644
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -1707,6 +1707,9 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
+     function_name, function_args, effective_task_id, tool_call_id, middleware_trace = (
+         ref.name, ref.args, ref.task_id, ref.call_id, ref.trace,
+     )
++    # OKEngine 13: non-registry handlers count only once they returned (inline tools count inside
++    # INLINE_TOOL_EXECUTORS; registry tools inside ToolRegistry.dispatch).
++    from tools.tool_execution_telemetry import recording_handler
+     if function_name != "delegate_task" and function_name in INLINE_TOOL_EXECUTORS:
+         # Agent-level tools that need live AIAgent state; table shared with invoke_tool.
+         inline_executor = INLINE_TOOL_EXECUTORS[function_name]
+@@ -1719,11 +1722,13 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
+         from tools.registry import registry
+         return _SequentialDispatch(
+             lambda next_args: call_with_arg_checks(
+-                registry.get_entry(function_name), next_args, agent._dispatch_delegate_task),
++                registry.get_entry(function_name), next_args,
++                recording_handler(function_name, agent._dispatch_delegate_task)),
+             spinner=spinner, is_delegate=True)
+     if is_context_engine_tool(agent, function_name):
+         return _SequentialDispatch(
+-            execute=lambda next_args: agent.context_compressor.handle_tool_call(function_name, next_args, messages=messages),
++            execute=recording_handler(function_name, lambda next_args: agent.context_compressor.handle_tool_call(
++                function_name, next_args, messages=messages)),
+             spinner=_start_quiet_tool_spinner(agent, function_name, function_args, gate=False),
+             error_result=lambda e: json.dumps({"error": f"Context engine tool '{function_name}' failed: {e}"}),
+             error_log="context_engine.handle_tool_call raised for %s: %s",
+@@ -1731,10 +1736,10 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
+     if is_memory_provider_tool(agent, function_name):
+         # Memory-provider tools (hindsight_retain, honcho_search, ...) are not in the registry.
+         return _SequentialDispatch(
+-            execute=lambda next_args: agent._memory_manager.handle_tool_call(
++            execute=recording_handler(function_name, lambda next_args: agent._memory_manager.handle_tool_call(
+                 function_name, next_args,
+                 caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
+-            ),
++            )),
+             spinner=_start_quiet_tool_spinner(agent, function_name, function_args),
+             error_result=lambda e: json.dumps({"error": f"Memory tool '{function_name}' failed: {e}"}),
+             error_log="memory_manager.handle_tool_call raised for %s: %s",
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index 61385fef6cf0a77f861b4bf24d8fb6db0458a945..1222633ca09ba590452bf74cae03c955b3243f37 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -2442,6 +2442,9 @@ def run_job(
+                                  execution_id=execution_id)
+     job_id = job["id"]
+     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
++    # OKEngine 13: published on the CALLER's dict (run_in_process shares it). Reset before any
++    # early-return gate: cron-plus reads an absent key as "unpatched runtime" and stays silent.
++    job["_okengine_executed_tool_calls"] = 0
+ 
+     _cron_session_id = (owner_execution[1] if owner_execution is not None else
+                         f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}")
+@@ -2486,9 +2489,21 @@ def run_job(
+                                       report_only=bool(_script_failed))
+         _audit = _FireAudit(job, job_id, model)
+ 
+-        result = _run_agent_with_watchdog(
+-            agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+-            worker_state=_worker_state)
++        from tools.tool_execution_telemetry import capture_completed_tool_handlers
++        _completed_count = 0
++        _completed_lock = threading.Lock()
++
++        def _record_completed(_name: str) -> None:
++            nonlocal _completed_count
++            with _completed_lock:
++                _completed_count += 1
++
++        # The watchdog runs the turn in a copied context, so tool threads inherit this sink.
++        with capture_completed_tool_handlers(_record_completed):
++            result = _run_agent_with_watchdog(
++                agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
++                worker_state=_worker_state)
++        job["_okengine_executed_tool_calls"] = _completed_count
+         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
+                 and _cron_failure_marker_error(final_response) is None):
+diff --git a/tests/cron/test_okengine_completed_tool_receipt.py b/tests/cron/test_okengine_completed_tool_receipt.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6890f9ffe80cc0304513c80386d6629074e94afb
+--- /dev/null
++++ b/tests/cron/test_okengine_completed_tool_receipt.py
+@@ -0,0 +1,118 @@
++"""OKEngine carried patch 13: the caller's job dict carries ``_okengine_executed_tool_calls``.
++
++cron-plus hands ``run_job(job, run_in_process=True)`` the dict it later verifies receipts against,
++and treats a MISSING key as "unpatched runtime, stay silent". So the key must be present after every
++in-process run, zero included, or the zero-work guard switches off without an error. Under
++``run_in_process`` the turn runs in the caller's process on the caller's own dict, so no
++``RUN_JOB_FLAGS`` hand-off (gateway/session_cron.py) is involved.
++"""
++import json
++from unittest.mock import create_autospec
++
++import pytest
++
++import cron.scheduler as scheduler
++from tests.cron import okengine_cron_harness as harness
++from tools.registry import ToolRegistry
++
++KEY = "_okengine_executed_tool_calls"
++
++
++def _lane(**extra):
++    return {"id": "receipt-lane", "name": "Receipt lane", "prompt": "Work the lane",
++            "model": "fixture-model", "schedule_display": "manual", **extra}
++
++
++def _probe_registry():
++    reg = ToolRegistry()
++    reg.register(name="receipt_probe", toolset="fixture",
++                 schema={"name": "receipt_probe", "description": "fixture",
++                         "parameters": {"type": "object", "properties": {}}},
++                 handler=lambda args, **_kw: '{"ok":true}')
++    return reg
++
++
++def test_no_tool_run_publishes_zero_not_absent(monkeypatch, tmp_path):
++    harness.install(monkeypatch, tmp_path)
++    job = _lane()
++    success, _doc, final, error = harness.run(job)
++    assert (success, final, error) == (True, "lane done", None)
++    assert KEY in job, "an absent key reads as an unpatched runtime and silences cron-plus's guard"
++    assert job[KEY] == 0
++
++
++def test_completed_handlers_reach_the_callers_own_dict(monkeypatch, tmp_path):
++    reg = _probe_registry()
++
++    def turn(agent, prompt):
++        reg.dispatch("receipt_probe", {})
++        reg.dispatch("receipt_probe", {})
++        reg.dispatch("not_registered", {})          # a dispatcher error is not a completion
++
++    harness.install(monkeypatch, tmp_path, turn=turn)
++    job = _lane()
++    caller_view = job                               # the object cron-plus keeps
++    harness.run(job)
++    assert caller_view[KEY] == 2
++
++
++def test_model_intent_alone_cannot_satisfy_the_count(monkeypatch, tmp_path):
++    """A transcript that names a tool call, with no handler run, stays at zero."""
++    def turn(agent, prompt):
++        agent.transcript = [{"role": "assistant", "tool_calls": [{"function": {"name": "receipt_probe"}}]},
++                            {"role": "tool", "name": "receipt_probe", "content": json.dumps({"ok": True})}]
++
++    harness.install(monkeypatch, tmp_path, turn=turn)
++    job = _lane()
++    harness.run(job)
++    assert job[KEY] == 0
++
++
++def test_count_resets_for_each_fire(monkeypatch, tmp_path):
++    harness.install(monkeypatch, tmp_path)
++    job = _lane(**{KEY: 7})                         # left over from a previous fire on this dict
++    harness.run(job)
++    assert job[KEY] == 0
++
++
++def test_early_return_fire_still_publishes_zero(monkeypatch, tmp_path):
++    """A wake-gate skip returns before any agent exists; the key is still set."""
++    harness.install(monkeypatch, tmp_path)
++    monkeypatch.setattr(scheduler, "_run_job_script_with_claim_heartbeat",
++                        lambda *a, **k: (True, '{"wakeAgent": false}'))
++    job = _lane(script="gate.sh", **{KEY: 3})
++    success, _doc, _final, _error = harness.run(job)
++    assert success is True
++    assert job[KEY] == 0
++
++
++def test_preparation_failure_propagates_with_the_key_already_published(monkeypatch, tmp_path):
++    """A failure before the fire's run scope exists (here the collection script cannot start) is
++    re-raised to the caller, not turned into a result, and the reset key is already on the dict."""
++    harness.install(monkeypatch, tmp_path)
++    launch = create_autospec(scheduler._run_job_script_with_claim_heartbeat,
++                             side_effect=OSError("collection interpreter missing"))
++    monkeypatch.setattr(scheduler, "_run_job_script_with_claim_heartbeat", launch)
++    job = _lane(script="collect.sh", **{KEY: 5})
++    with pytest.raises(OSError, match="collection interpreter missing"):
++        harness.run(job)
++    launch.assert_called_once()
++    assert job[KEY] == 0, "the stale count must be reset before preparation can fail"
++
++
++def test_quota_closed_failure_parks_the_job_and_still_publishes_the_key(monkeypatch, tmp_path):
++    """A turn failed by a provider quota window with a known reopen time is a failed fire whose job
++    dict carries the hold for bookkeeping, and the executed-tool key stays present."""
++    from hermes_cli.auth_codex import _codex_quota_exhausted_error
++
++    def turn(agent, prompt):
++        raise _codex_quota_exhausted_error(900)
++
++    harness.install(monkeypatch, tmp_path, turn=turn)
++    job = _lane(**{KEY: 4})
++    success, doc, final, error = harness.run(job)
++    assert success is False and final == ""
++    assert "quota exhausted" in error, error
++    assert "(FAILED)" in doc
++    assert job["_quota_hold_seconds"] == 900.0
++    assert job[KEY] == 0
+diff --git a/tests/tools/test_okengine_completed_tool_telemetry.py b/tests/tools/test_okengine_completed_tool_telemetry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a895823d056b82a82813acd2fbaec893bf16c1d4
+--- /dev/null
++++ b/tests/tools/test_okengine_completed_tool_telemetry.py
+@@ -0,0 +1,348 @@
++"""OKEngine carried patch 13: completion telemetry is tied to concrete handler returns, not model
++intent or dispatch attempts."""
++
++import concurrent.futures
++import contextvars
++import json
++import threading
++from types import SimpleNamespace
++from unittest.mock import create_autospec, patch
++
++import pytest
++
++from agent.context_engine import ContextEngine
++from agent.delegation_context import delegated_child_context
++from agent.memory_manager import MemoryManager
++from agent.agent_runtime_helpers import invoke_tool
++from agent.tool_executor import _ToolCallRef, _resolve_sequential_dispatch
++from tools.registry import ToolRegistry, registry as global_registry
++from tools.context import propagate_context_to_thread
++from tools.todo_tool import TodoStore
++from tools.tool_execution_telemetry import (
++    capture_completed_tool_handlers, record_completed_connector_handler, recording_handler)
++
++
++def _schema(name, properties=None, required=None):
++    params = {"type": "object", "properties": properties or {}}
++    if required:
++        params["required"] = required
++    return {"name": name, "description": "disposable fixture tool", "parameters": params}
++
++
++def _registry_with_probe(handler, *, is_async=False, **schema_kw):
++    reg = ToolRegistry()
++    reg.register(name="receipt_probe", toolset="fixture", schema=_schema("receipt_probe", **schema_kw),
++                 handler=handler, is_async=is_async)
++    return reg
++
++
++def test_completed_registry_handler_is_counted_once():
++    calls = []
++    reg = _registry_with_probe(lambda args, **_kw: calls.append(args) or '{"ok":true}')
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        result = reg.dispatch("receipt_probe", {"key": "selected"})
++    assert json.loads(result) == {"ok": True}
++    assert calls == [{"key": "selected"}]
++    assert completed == ["receipt_probe"]
++
++
++def test_handler_returning_its_own_error_payload_still_completed():
++    reg = _registry_with_probe(lambda _args, **_kw: '{"error":"nothing to do"}')
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        reg.dispatch("receipt_probe", {})
++    assert completed == ["receipt_probe"], "the handler ran and returned; that is a completion"
++
++
++def test_completed_handler_sink_failure_does_not_retry_tool(caplog):
++    calls = []
++    reg = _registry_with_probe(lambda args, **_kw: calls.append(args) or '{"ok":true}')
++
++    def broken_sink(_name):
++        raise RuntimeError("disposable completion sink failure")
++
++    with capture_completed_tool_handlers(broken_sink):
++        result = reg.dispatch("receipt_probe", {"key": "selected"})
++    assert json.loads(result) == {"ok": True}
++    assert calls == [{"key": "selected"}], "telemetry failure must not cause a second execution"
++    assert any("Completed-tool telemetry sink failed" in row.message for row in caplog.records)
++
++
++def test_dispatcher_errors_are_not_completions():
++    """registry.dispatch turns these into ordinary tool_error results; none is a completion."""
++    def failing_handler(_args, **_kw):
++        raise RuntimeError("handler failed before a result")
++
++    raising = _registry_with_probe(failing_handler)
++    bad_type = _registry_with_probe(lambda _a, **_k: 42)
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        missing = raising.dispatch("not_registered", {})
++        raised = raising.dispatch("receipt_probe", {})
++        contract = bad_type.dispatch("receipt_probe", {})
++    for payload in (missing, raised, contract):
++        assert "error" in json.loads(payload)
++    assert completed == [], "unknown tool, raised handler, unsupported result type"
++
++
++def test_argument_refusal_is_not_a_completion(monkeypatch):
++    """``check_tool_args`` refuses before the handler runs (registry.py dispatch)."""
++    import tools.arg_validation as arg_validation
++
++    calls = []
++    reg = _registry_with_probe(lambda args, **_kw: calls.append(args) or '{"ok":true}')
++    monkeypatch.setattr(arg_validation, "check_tool_args",
++                        lambda entry, args: ('{"error":"missing required argument"}', [], ""))
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        assert "error" in json.loads(reg.dispatch("receipt_probe", {}))
++    assert calls == [] and completed == []
++
++
++def test_async_registry_handler_completion_is_counted():
++    async def handler(_args, **_kw):
++        return '{"ok":true}'
++
++    reg = _registry_with_probe(handler, is_async=True)
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        result = reg.dispatch("receipt_probe", {})
++    assert json.loads(result) == {"ok": True}
++    assert completed == ["receipt_probe"]
++
++
++def test_recording_handler_counts_only_after_return():
++    completed = []
++    good = recording_handler("delegate_task", lambda args: {"done": args["key"]})
++
++    def fail(_args):
++        raise RuntimeError("no result")
++
++    bad = recording_handler("delegate_task", fail)
++    with capture_completed_tool_handlers(completed.append):
++        assert good({"key": "selected"}) == {"done": "selected"}
++        with pytest.raises(RuntimeError, match="no result"):
++            bad({})
++    assert completed == ["delegate_task"]
++
++
++def test_connector_transport_error_or_malformed_envelope_is_not_counted():
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        record_completed_connector_handler("connectors__probe__read", '{"error":{"code":"UNAVAILABLE"}}')
++        record_completed_connector_handler("connectors__probe__read", "not json")
++        record_completed_connector_handler("connectors__probe__read", '{"response":{"content":"ok"}}')
++    assert completed == ["connectors__probe__read"]
++
++
++def test_connector_dispatch_counts_only_returned_envelope(monkeypatch):
++    from tools import calls
++    from tools.context import CallIds
++
++    response = '{"response":{"content":"ok"}}'
++    completed = []
++    with (
++        patch("tools.connectors.dispatch_connector_call", autospec=True, return_value=response) as connector,
++        capture_completed_tool_handlers(completed.append),
++    ):
++        result = calls._execute_tool(
++            "connectors__fixture__read", {"key": "selected"}, {"key": "selected"},
++            CallIds("disposable-task", "disposable-session", "disposable-call", None, None, None),
++            user_task="disposable request", enabled_tools=None, skip_tool_execution_middleware=True)
++    assert result == response
++    connector.assert_called_once()
++    assert completed == ["connectors__fixture__read"]
++
++
++@pytest.fixture
++def bridged_tool():
++    """A real tool in the global registry, reachable through the Tool Search ``tool_call`` bridge."""
++    name, toolset, calls = "okengine_probe_bridge_op", "okengine-probe-bridge", []
++    global_registry.register(
++        name=name, toolset=toolset, schema=_schema(name, {"doc": {"type": "string"}}),
++        handler=lambda args, **_kw: calls.append(args) or json.dumps({"ok": True}))
++    try:
++        yield name, toolset, calls
++    finally:
++        global_registry.deregister(name)
++
++
++def test_tool_search_bridge_call_counts_the_real_tool_once(bridged_tool):
++    from tools import calls as call_path
++
++    name, toolset, calls = bridged_tool
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        result = json.loads(call_path.handle_function_call(
++            function_name="tool_call", function_args={"name": name, "arguments": {"doc": "abc"}},
++            enabled_toolsets=[toolset]))
++    assert result == {"ok": True} and calls == [{"doc": "abc"}]
++    assert completed == [name], "the bridge itself must not be counted on top of the real tool"
++
++
++def test_worker_context_carries_completion_sink_without_cross_fire_leak():
++    reg = _registry_with_probe(lambda _args, **_kw: '{"ok":true}')
++    completed, lock = [], threading.Lock()
++
++    def record(name):
++        with lock:
++            completed.append(name)
++
++    with capture_completed_tool_handlers(record):
++        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
++            futures = [pool.submit(propagate_context_to_thread(reg.dispatch), "receipt_probe", {})
++                       for _ in range(40)]
++            assert all(json.loads(f.result()) == {"ok": True} for f in futures)
++    assert len(completed) == 40
++    reg.dispatch("receipt_probe", {})
++    assert len(completed) == 40, "the sink must be reset after the scoped fire"
++
++
++def test_delegated_child_handlers_count_like_the_old_series():
++    """Delegate children run in a copied context (agent/subagents/child_run.py), as on v0.21.3, so a
++    child's completed handler reaches the parent fire's sink."""
++    reg = _registry_with_probe(lambda _args, **_kw: '{"ok":true}')
++    completed = []
++
++    def child():
++        with delegated_child_context("child-session"):
++            return reg.dispatch("receipt_probe", {})
++
++    with capture_completed_tool_handlers(completed.append):
++        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
++            pool.submit(contextvars.copy_context().run, child).result()
++    assert completed == ["receipt_probe"]
++
++
++@pytest.fixture
++def invoke_agent(tmp_path, monkeypatch):
++    from tools import calls
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
++    reg = _registry_with_probe(lambda args, **_kw: json.dumps({"args": args}))
++    monkeypatch.setattr(calls, "registry", reg)
++    return SimpleNamespace(
++        session_id="disposable-session", _current_turn_id="disposable-turn",
++        _current_api_request_id="disposable-api", _memory_manager=None,
++        _todo_store=TodoStore(), valid_tool_names=["receipt_probe", "todo_list"],
++        enabled_toolsets=None, disabled_toolsets=None, _context_engine_tool_names=set(),
++        quiet_mode=True, _should_emit_quiet_tool_messages=lambda: False,
++    )
++
++
++def test_concurrent_registry_invoke_counts_completion(invoke_agent):
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        result = invoke_tool(invoke_agent, "receipt_probe", {"key": "selected"}, "disposable-task",
++                             tool_call_id="disposable-call")
++    assert json.loads(result) == {"args": {"key": "selected"}}
++    assert completed == ["receipt_probe"]
++
++
++def test_concurrent_inline_todo_invoke_counts_completion(invoke_agent):
++    todos = [{"id": "selected", "content": "Check retained receipt", "status": "pending"}]
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        result = invoke_tool(invoke_agent, "todo_list", {"todos": todos}, "disposable-task",
++                             tool_call_id="inline-call", pre_tool_block_checked=True)
++    assert json.loads(result)["todos"] == todos
++    assert completed == ["todo_list"]
++
++
++def test_concurrent_plugin_block_prevents_completion(invoke_agent):
++    completed = []
++    with (
++        capture_completed_tool_handlers(completed.append),
++        patch("hermes_cli.plugins._dispatch_pre_tool_call_hooks", autospec=True,
++              return_value=("blocked by disposable plugin", None)),
++    ):
++        result = invoke_tool(invoke_agent, "receipt_probe", {"key": "selected"}, "disposable-task",
++                             tool_call_id="blocked-call", skip_tool_request_middleware=True)
++    assert json.loads(result) == {"error": "blocked by disposable plugin"}
++    assert completed == [], "plugin-blocked model intent must not count as completed execution"
++
++
++def test_concurrent_memory_provider_tool_counts_return(invoke_agent):
++    manager = create_autospec(MemoryManager, instance=True)
++    manager.has_tool.side_effect = lambda name: name == "memory_probe"
++    manager.handle_tool_call.side_effect = lambda name, args, **_kw: json.dumps({"name": name})
++    invoke_agent._memory_manager = manager
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        invoke_tool(invoke_agent, "memory_probe", {}, "disposable-task", tool_call_id="m",
++                    pre_tool_block_checked=True, skip_tool_request_middleware=True)
++    assert completed == ["memory_probe"]
++
++
++def test_sequential_inline_todo_dispatch_counts_completion(invoke_agent):
++    todos = [{"id": "sequential", "content": "Check retained receipt", "status": "pending"}]
++    ref = _ToolCallRef("todo_list", {"todos": todos}, "disposable-task", "todo-call", [])
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        result = _resolve_sequential_dispatch(invoke_agent, ref, []).execute(ref.args)
++    assert json.loads(result)["todos"] == todos
++    assert completed == ["todo_list"]
++
++
++def test_sequential_delegate_dispatch_counts_only_returned_handler(invoke_agent):
++    calls = []
++
++    def delegate(args):
++        calls.append(args)
++        if args.get("fail"):
++            raise RuntimeError("disposable delegate failure")
++        return {"accepted": args["goal"]}
++
++    invoke_agent._dispatch_delegate_task = delegate
++    ref = _ToolCallRef("delegate_task", {"goal": "selected"}, "disposable-task", "delegate-call", [])
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        dispatch = _resolve_sequential_dispatch(invoke_agent, ref, [])
++        assert dispatch.is_delegate
++        assert dispatch.execute(ref.args) == {"accepted": "selected"}
++        with pytest.raises(RuntimeError, match="disposable delegate failure"):
++            dispatch.execute({"goal": "x", "fail": True})
++    assert completed == ["delegate_task"]
++
++
++def test_sequential_context_engine_dispatch_counts_returned_handler(invoke_agent):
++    invoke_agent._context_engine_tool_names = {"context_probe"}
++    engine = create_autospec(ContextEngine, instance=True)
++    engine.handle_tool_call.side_effect = lambda name, args, *, messages: json.dumps({"name": name})
++    invoke_agent.context_compressor = engine
++    ref = _ToolCallRef("context_probe", {"key": "selected"}, "disposable-task", "context-call", [])
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        _resolve_sequential_dispatch(invoke_agent, ref, []).execute(ref.args)
++    assert completed == ["context_probe"]
++
++
++def test_sequential_memory_dispatch_counts_return_and_excludes_exception(invoke_agent):
++    manager = create_autospec(MemoryManager, instance=True)
++    manager.has_tool.side_effect = lambda name: name == "memory_probe"
++
++    def memory_call(name, args, **_kw):
++        if args.get("fail"):
++            raise RuntimeError("disposable memory failure")
++        return json.dumps({"name": name})
++
++    manager.handle_tool_call.side_effect = memory_call
++    invoke_agent._memory_manager = manager
++    ref = _ToolCallRef("memory_probe", {"key": "selected"}, "disposable-task", "memory-call", [])
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        dispatch = _resolve_sequential_dispatch(invoke_agent, ref, [])
++        dispatch.execute(ref.args)
++        with pytest.raises(RuntimeError, match="disposable memory failure"):
++            dispatch.execute({"fail": True})
++    assert completed == ["memory_probe"]
++
++
++def test_sequential_registry_dispatch_counts_completion(invoke_agent):
++    ref = _ToolCallRef("receipt_probe", {"key": "selected"}, "disposable-task", "registry-call", [])
++    completed = []
++    with capture_completed_tool_handlers(completed.append):
++        result = _resolve_sequential_dispatch(invoke_agent, ref, []).execute(ref.args)
++    assert json.loads(result) == {"args": {"key": "selected"}}
++    assert completed == ["receipt_probe"]
+diff --git a/tools/calls.py b/tools/calls.py
+index c776d913a715746df20d5c93cb2a47b234735676..c7d0ecc595e0801e07551a960c1a2aa27c86de92 100644
+--- a/tools/calls.py
++++ b/tools/calls.py
+@@ -331,7 +331,10 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
+     def _dispatch(next_args: dict[str, Any]) -> Any:
+         from tools.connectors import dispatch_connector_call, is_connector_name
+         if is_connector_name(function_name):
+-            return dispatch_connector_call(function_name, next_args, ids.tool_call_id, ids.turn_id, ids.task_id)
++            result = dispatch_connector_call(function_name, next_args, ids.tool_call_id, ids.turn_id, ids.task_id)
++            from tools.tool_execution_telemetry import record_completed_connector_handler  # OKEngine 13
++            record_completed_connector_handler(function_name, result)
++            return result
+         if registry.get_entry(function_name) is None and function_name.startswith("mcp__"):
+             from tools.mcp.manager import lookup_parked_mcp_tool, try_revive_parked_tool  # health: allow PLC0415 -- keep MCP runtime lazy on non-MCP calls
+             if parked_server := lookup_parked_mcp_tool(function_name):
+diff --git a/tools/registry.py b/tools/registry.py
+index 0f4fceeadc0ebff2202fcb6f1ba65148fb372f92..e801c045ddab868c15e344550935cba8e1244d45 100644
+--- a/tools/registry.py
++++ b/tools/registry.py
+@@ -1036,7 +1036,13 @@ class ToolRegistry:
+                 result = run_async(entry.handler(args, **kwargs))
+             else:
+                 result = entry.handler(args, **kwargs)
+-            return flag_unknown_args(self._normalize_handler_result(name, result), name, unknown, valid)
++            normalized = self._normalize_handler_result(name, result)
++            if isinstance(result, str) or normalized is result:
++                # OKEngine 13: the handler returned a supported result; an unsupported type was
++                # turned into a contract error above and is not a completion.
++                from tools.tool_execution_telemetry import record_completed_tool_handler
++                record_completed_tool_handler(name)
++            return flag_unknown_args(normalized, name, unknown, valid)
+         except Exception as e:
+             # exc_info already renders the exception, so keep the message copy bounded.
+             logger.exception("Tool %s dispatch error: %s", name, _bound_error_text(str(e)))
+diff --git a/tools/tool_execution_telemetry.py b/tools/tool_execution_telemetry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb121929c9d134a5bce32e46eb0fe2072e9b17dd
+--- /dev/null
++++ b/tools/tool_execution_telemetry.py
+@@ -0,0 +1,63 @@
++"""OKEngine carried patch 13: per-fire completion sink for real tool handlers, via a ContextVar.
++
++No sink is installed for ordinary agent turns. Cron installs one while its conversation runs, and
++worker-thread context copies (tool threads, delegate children) carry the same callback.
++
++A handler counts only once it RETURNED. Dispatcher refusals (unknown tool, hosted-scope or argument
++refusal, an exception turned into ``tool_error``, an unsupported result type) are not completions,
++and upstream's ``agent/turn_tool_tally.py`` attempt count is not a substitute. The Tool Search
++``tool_call`` bridge is never counted itself: it re-dispatches the real tool, which counts once.
++(Module name kept from the v0.21.3 series: patches 18 and 23 import it.)
++"""
++
++from contextlib import contextmanager
++from contextvars import ContextVar
++import json
++import logging
++from typing import Any, Callable, Iterator, Optional
++
++logger = logging.getLogger(__name__)
++_completed_sink: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
++    "hermes_completed_tool_handler_sink", default=None)
++
++
++@contextmanager
++def capture_completed_tool_handlers(sink: Callable[[str], None]) -> Iterator[None]:
++    token = _completed_sink.set(sink)
++    try:
++        yield
++    finally:
++        _completed_sink.reset(token)
++
++
++def record_completed_tool_handler(name: str) -> None:
++    """Record only after a concrete handler returned, never a model request."""
++    sink = _completed_sink.get()
++    if sink is None:
++        return
++    try:
++        sink(name)
++    except Exception:
++        # Telemetry must not turn a completed tool into a duplicate retry.
++        logger.exception("Completed-tool telemetry sink failed for %s", name)
++
++
++def recording_handler(name: str, call: Callable[[Any], Any]) -> Callable[[Any], Any]:
++    """Wrap a non-registry handler (inline, delegate, context-engine, memory-provider tool) so it
++    counts only after it returned; a raised call is not counted."""
++    def _run(args: Any) -> Any:
++        result = call(args)
++        record_completed_tool_handler(name)
++        return result
++    return _run
++
++
++def record_completed_connector_handler(name: str, result: object) -> None:
++    """Count only a connector response, not a transport/error envelope."""
++    try:
++        envelope = json.loads(result) if isinstance(result, str) else result
++    except (TypeError, ValueError):
++        return
++    if (isinstance(envelope, dict) and "response" in envelope
++            and "error" not in envelope):
++        record_completed_tool_handler(name)

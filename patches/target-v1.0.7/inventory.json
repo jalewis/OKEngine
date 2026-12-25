@@ -1,0 +1,608 @@
+{
+  "schema_version": 1,
+  "target": {
+    "version": "v1.0.7",
+    "tag": "v1.0.7",
+    "sha": "364f6582025d4c9c85690e1030924699f175b02d"
+  },
+  "base_inventory": "patches/target-v2026.9.14/inventory.json",
+  "upstream_contract_tests": [],
+  "policy": {
+    "maximum_patch_count": 24,
+    "maximum_touched_upstream_files": 35,
+    "adapter_issue": 1164,
+    "adapter_decision": "Hybrid (okengine#1164 note 49617): carry patches where Hermes 1.0 offers no enforced seam (write guard, cron scope, retry contract), retire to engine-side adapters (plugins, config, validate rules) where a supported extension point holds the behavior, and run cron-plus agent jobs in process (C1 option a, note 49612).",
+    "measured_existing_upstream_files": [
+      "agent/agent_init.py",
+      "agent/codex_responses_adapter.py",
+      "agent/conversation_loop.py",
+      "agent/inline_tool_executors.py",
+      "agent/model_metadata.py",
+      "agent/tool_executor.py",
+      "agent/turn_api_error.py",
+      "agent/turn_overflow.py",
+      "cron/prompt_scan.py",
+      "cron/scheduler.py",
+      "cron/scheduler_prompt.py",
+      "cron/scheduler_turn_verdict.py",
+      "gateway/platforms/api_server.py",
+      "hermes_cli/config.py",
+      "run_agent.py",
+      "tests/agent/test_codex_responses_adapter.py",
+      "tests/cron/test_cron_mcp_toolset_empty_block.py",
+      "tests/cron/test_scheduler.py",
+      "tests/hermes_cli/test_config.py",
+      "tests/tools/test_cronjob_tools.py",
+      "tools/builtin/files/operations.py",
+      "tools/builtin/files/tool.py",
+      "tools/builtin/files/v4a.py",
+      "tools/calls.py",
+      "tools/mcp/handlers.py",
+      "tools/mcp/policy.py",
+      "tools/mcp/runtime.py",
+      "tools/mcp/schema.py",
+      "tools/registry.py",
+      "tools/toolsets.py"
+    ]
+  },
+  "dispositions": [
+    {
+      "original_id": "01",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/01-file-operations-vault-guard.patch",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Enforce OKF write authorization and reserved/tombstone invariants in native file operations.",
+      "rationale": "Hermes 1.0 has no operations-layer pre-write policy hook (pre_tool_call/middleware are tool-layer, see unresolved paths and are bypassed by PluginContext.dispatch_tool). Backend-resolved guard on write_file, patch replace (now routed through write_file: whole resulting page schema-checked, read-echo check scoped to new_string), delete/move, and V4A refusals moved into the validate-first phase (entry_write_denied for Delete, patch_v4a pre-loop for Add/Update echo/Move, whole-page Update check in _validate_operations) so a refused multi-file patch writes nothing. Guard module relocated to tools/builtin/files/ with the validator import root fixed to parents[3]; fails closed when the overlay validator has no YAML parser.",
+      "upstream_surfaces": [
+        "tools/builtin/files/okengine_guard.py",
+        "tools/builtin/files/operations.py",
+        "tools/builtin/files/v4a.py"
+      ],
+      "tests": [
+        "tests/tools/test_okengine_file_mutation_paths.py",
+        "tests/tools/test_okengine_file_operations_guard.py"
+      ],
+      "retirement_criteria": "Retire only when all Hermes file mutations support an equivalent external policy hook.",
+      "conflict_risk": "high"
+    },
+    {
+      "original_id": "02",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/02-doubled-write-path.patch",
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Reject doubled wiki path segments caused by confused working directories.",
+      "rationale": "Task-resolved doubled-path refusal retained in write_file_tool; upstream only warns on outside-workspace relative paths.",
+      "upstream_surfaces": [
+        "tools/builtin/files/tool.py"
+      ],
+      "tests": [
+        "tests/tools/test_okengine_doubled_write_path.py"
+      ],
+      "retirement_criteria": "Retire when upstream validates canonicalized write paths equivalently.",
+      "conflict_risk": "low"
+    },
+    {
+      "original_id": "03",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/03-script-failure-report-only.patch",
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Strip every tool from the agent woken to report a failed data-collection script.",
+      "rationale": "v1.0.7 still builds that agent with the job's full toolset (only the prompt text was redacted, #156227). A per-fire ContextVar sink marks the failure; the agent gets enabled_toolsets=[] and a report-only instruction appended to upstream's redacted Script Error block.",
+      "upstream_surfaces": [
+        "cron/scheduler.py",
+        "cron/scheduler_prompt.py"
+      ],
+      "tests": [
+        "tests/cron/test_okengine_script_failure_report_only.py"
+      ],
+      "retirement_criteria": "Retire when upstream failure agents are report-only by contract.",
+      "conflict_risk": "medium",
+      "ownership_changes": {
+        "purpose": "1.0 gives the report agent every tool by default; the port strips all of them, not only mutating ones.",
+        "conflict_risk": "Carried through a context variable and a new harness instead of a changed return shape."
+      }
+    },
+    {
+      "original_id": "04",
+      "status": "retired",
+      "artifact": null,
+      "owner": "okengine-maintainers",
+      "classification": "temporary-compatibility",
+      "purpose": "Supply corrected DeepSeek v4 peak pricing metadata.",
+      "rationale": "display-only cost estimates (operator 2026-12-19)",
+      "upstream_surfaces": [],
+      "tests": [],
+      "retirement_criteria": "Retire after the pinned upstream pricing table contains verified equivalent entries.",
+      "conflict_risk": "medium",
+      "retired_by": {
+        "kind": "decision",
+        "evidence": [
+          "okengine#1164 note 49617"
+        ]
+      }
+    },
+    {
+      "original_id": "05",
+      "status": "retired",
+      "artifact": "patches/target-v1.0.7/05-native-delegate-session-retirement-test.patch",
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Close delegated session rows instead of leaking active state.",
+      "rationale": "Test-only. Native 1.0 still finalizes owned child rows in AIAgent._finalize_owned_session_row (run_agent.py) and defers close after a timeout through a Future done-callback (agent/subagents/child_run.py). Rewritten for the 1.0 layout: agent.subagents.spawn._build_child_agent, agent.subagents.child_run._close_child/_defer_close_after_timeout, delegation config patched in its owner agent.subagents.config. 1.0 reserves the child's row at build time with a parent_session_id foreign key, so the fixture seeds the parent row and no longer creates the child row itself.",
+      "upstream_surfaces": [],
+      "tests": [
+        "tests/agent/subagents/test_okengine_delegate_native_retirement.py"
+      ],
+      "retirement_criteria": "Retire when upstream always stamps delegated session completion.",
+      "conflict_risk": "medium"
+    },
+    {
+      "original_id": "06",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Thread a lane-specific Ollama context limit through agent initialization.",
+      "conflict_risk": "high",
+      "status": "retired",
+      "artifact": null,
+      "upstream_surfaces": [],
+      "tests": [],
+      "rationale": "Config adapter: Hermes 1.0 applies only the global model.ollama_num_ctx; every live profile value already equals it and llama.cpp ignores num_ctx. framework validate FAILs a profile value that differs from the global one, so a divergent lane fails loudly.",
+      "retirement_criteria": "Retire if upstream exposes an equivalent per-job context configuration contract.",
+      "retired_by": {
+        "kind": "adapter",
+        "evidence": [
+          "scripts/framework_validate_models.py",
+          "tests/cron/test_model_profiles.py"
+        ]
+      }
+    },
+    {
+      "original_id": "07",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/07-api-server-default-runtime.patch",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Select the interactive API model and runtime independently from the gateway (cron/bulk) default.",
+      "rationale": "1.0 model_routes covers alias routing but not the API_SERVER_INFERENCE_PROVIDER/_MODEL env contract the engine reads (framework validate, migrations), and the session-API turn path (prepare_api_runtime) resolves a route provider with required=False, keeping the bulk base_url/key under the route's provider name on failure. Carried: a patch-owned resolver applied inside _select_agent_runtime (the precedence owner both API paths call) when no request/route/override provider is selected, plus required=bool(request_provider or route_provider).",
+      "upstream_surfaces": [
+        "gateway/platforms/api_server.py",
+        "gateway/platforms/api_server_okengine_inference.py"
+      ],
+      "tests": [
+        "tests/gateway/test_okengine_api_server_default_model.py"
+      ],
+      "retirement_criteria": "Retire if upstream supports an env/config API-only inference default and fails closed when a route provider cannot be resolved on every API turn path.",
+      "conflict_risk": "medium",
+      "ownership_changes": {
+        "purpose": "1.0 has a second API turn path (session_api_turn) that also needs the runtime, not just the model.",
+        "retirement_criteria": "Names the fail-closed property on every 1.0 API turn path."
+      }
+    },
+    {
+      "original_id": "08",
+      "status": "retired",
+      "artifact": null,
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Rotate available web-search backends to distribute rate-limit load.",
+      "rationale": "v1.0.7 resolves web backends through registered web-provider plugins, so rotation no longer needs a tools/web_tools.py patch. The web-rotate plugin registers a 'rotate' provider: opt-in by web.backend/web.search_backend, round-robin over available search backends (never xai or itself), extraction to the first capable backend, typed failure envelopes. Private import tools.web_tools (validator warning, reviewed set pinned). Accepted limit: web_search_tool's per-provider memo and keyless rescue do not advance the ring.",
+      "upstream_surfaces": [],
+      "tests": [],
+      "retired_by": {
+        "kind": "adapter",
+        "evidence": [
+          "overlays/hermes-v1.0.7/plugins/web/rotate/provider.py",
+          "overlays/hermes-v1.0.7/plugins/web/rotate/__init__.py",
+          "overlays/hermes-v1.0.7/plugins/web/rotate/plugin.yaml",
+          "overlays/hermes-v1.0.7/tests/test_rotate_contract.py",
+          "overlays/hermes-v1.0.7/tests/test_plugin_validate_contract.py"
+        ]
+      },
+      "retirement_criteria": "Retire if provider rotation becomes an upstream policy extension.",
+      "conflict_risk": "medium"
+    },
+    {
+      "original_id": "09",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/09-22-cron-mcp-scope.patch",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Initialize only the MCP servers a cron lane's resolved enabled_toolsets names; never widen an explicit list.",
+      "rationale": "With run_in_process the agent turn runs in the cron-plus runner, and upstream's unscoped discover_mcp_tools() would connect every configured server there. Upstream's explicit-empty and no_mcp handling are reused; the remaining union of every enabled server into a built-in-only list is removed, and malformed lists are refused.",
+      "upstream_surfaces": [
+        "cron/okengine_mcp_scope.py",
+        "cron/scheduler.py"
+      ],
+      "tests": [
+        "tests/cron/test_cron_mcp_toolset_empty_block.py",
+        "tests/cron/test_okengine_mcp_scope.py",
+        "tests/cron/test_scheduler.py"
+      ],
+      "retirement_criteria": "Retire if upstream makes toolset-scoped MCP initialization mandatory for cron and stops unioning enabled servers into explicit job allowlists.",
+      "conflict_risk": "high",
+      "ownership_changes": {
+        "purpose": "1.0 unions enabled servers into explicit job allowlists; the port also refuses that widening.",
+        "retirement_criteria": "Adds the 1.0 union behavior the patch removes."
+      }
+    },
+    {
+      "original_id": "10",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/10-read-only-file-toolset.patch",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Expose file reads without a parallel native write path.",
+      "rationale": "Read-only file subsets (file_read, file_read_exact) closed to hostile plugin and MCP alias resolution. Toolsets and CONFIGURABLE_TOOLSETS moved to tools/toolsets.py. Behavior change: 1.0 read_file lists directories on host-path backends, so file_read_exact no longer excludes discovery (description reworded; open operator question).",
+      "upstream_surfaces": [
+        "tools/toolsets.py"
+      ],
+      "tests": [
+        "tests/test_okengine_read_only_file_toolsets.py"
+      ],
+      "retirement_criteria": "Retire if upstream ships an equivalent stable read-only toolset.",
+      "conflict_risk": "medium"
+    },
+    {
+      "original_id": "11",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/11-http-status-retry-policy.patch",
+      "owner": "okengine-maintainers",
+      "classification": "temporary-compatibility",
+      "purpose": "Apply status-specific total-attempt and fallback behavior for local inference pools (agent.http_status_policy).",
+      "rationale": "Narrowed: the 503x6/500x2 per-status total-attempt split is a fixed operator contract with no upstream equivalent. The fallback veto reuses 1.0's hook_declines_fallback flag but is stamped by the retry loop, because transform_api_error_classification fails open (callback failures isolated) and would have to replace the built-in reason. An exhausted status skips pre/post-classification and overflow recovery; a status-bound exhaustion skips the primary-client rebuild and 1.0's new post-exhaustion auto-recovery ladder (which would otherwise multiply 6 attempts by up to 5 cycles). Output-cap compaction respects compression.enabled: false. Dropped as absorbed or unneeded: the one-shot output-cap hunk, the no-false-reset hunk, the loop-ceiling seed (the loop adopts the handler's max_retries), and the long-context-tier/Nous/Z.AI gates in route_classified_error (not reachable on the custom local pool).",
+      "upstream_surfaces": [
+        "agent/agent_init.py",
+        "agent/okengine_http_status_policy.py",
+        "agent/turn_api_error.py",
+        "agent/turn_overflow.py"
+      ],
+      "tests": [
+        "tests/agent/test_okengine_http_status_policy.py"
+      ],
+      "retirement_criteria": "Retire when upstream retry policy supports equivalent per-status total-attempt configuration and a fail-closed fallback veto.",
+      "conflict_risk": "high",
+      "ownership_changes": {
+        "purpose": "Narrowed to total-attempt counts on 1.0's retry loop (operator decision, note 49617).",
+        "retirement_criteria": "Adds the fallback veto, which 1.0's fail-open hook cannot carry."
+      }
+    },
+    {
+      "original_id": "12",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/12-mcp-resource-uri-guidance.patch",
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Clarify MCP resource URI constraints in schemas and errors.",
+      "rationale": "Resource URI guidance distinguishes advertised file URI from host-local file. Guidance text moved to a patch-owned module; handlers.py hunks kept minimal (an error_suffix on _dispatch, a resource_uri_guidance flag on _make_utility_handler).",
+      "upstream_surfaces": [
+        "tools/mcp/handlers.py",
+        "tools/mcp/okengine_resource_guidance.py",
+        "tools/mcp/schema.py"
+      ],
+      "tests": [
+        "tests/tools/test_okengine_mcp_resource_uri_guidance.py"
+      ],
+      "retirement_criteria": "Retire when upstream schemas and errors provide equivalent guidance.",
+      "conflict_risk": "low"
+    },
+    {
+      "original_id": "13",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/13-cron-completed-tool-handlers.patch",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Publish the number of tool handlers that returned during a cron fire as job['_okengine_executed_tool_calls'].",
+      "rationale": "Upstream's agent/turn_tool_tally.py counts attempts. This counts completions only: dispatcher refusals are excluded and the Tool Search bridge is not counted on top of the real tool. Under run_in_process the caller's dict is written directly, so no RUN_JOB_FLAGS hand-off is needed; the key is reset before every early-return gate.",
+      "upstream_surfaces": [
+        "agent/inline_tool_executors.py",
+        "agent/tool_executor.py",
+        "cron/scheduler.py",
+        "tools/calls.py",
+        "tools/registry.py",
+        "tools/tool_execution_telemetry.py"
+      ],
+      "tests": [
+        "tests/cron/test_okengine_completed_tool_receipt.py",
+        "tests/tools/test_okengine_completed_tool_telemetry.py"
+      ],
+      "retirement_criteria": "Retire if upstream emits authoritative per-run completed-handler evidence that an external scheduler can read.",
+      "conflict_risk": "high",
+      "ownership_changes": {
+        "purpose": "Counts completed handlers across 1.0's split dispatch paths, published on the job dict.",
+        "retirement_criteria": "Restated for completed-handler evidence an external scheduler can read."
+      }
+    },
+    {
+      "original_id": "14",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/14-cron-executed-writes.patch",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Publish canonical executed OKEngine write receipts as job['_okengine_executed_writes'].",
+      "rationale": "Exact, start-anchored okengine write-server success lines are parsed at ToolRegistry.dispatch from returned handler results; model text never counts. Writes by delegate children in a copied context are recorded, as on v0.21.3.",
+      "upstream_surfaces": [
+        "cron/scheduler.py",
+        "tools/okengine_write_telemetry.py",
+        "tools/registry.py"
+      ],
+      "tests": [
+        "tests/cron/test_okengine_executed_writes.py",
+        "tests/tools/test_okengine_write_telemetry.py"
+      ],
+      "retirement_criteria": "Retire if upstream emits canonical write receipts after tool execution.",
+      "conflict_risk": "medium",
+      "ownership_changes": {
+        "purpose": "States where the receipts are published for the cron-plus runner.",
+        "conflict_risk": "Parser module unchanged; only the registry dispatch hunk is upstream-facing."
+      }
+    },
+    {
+      "original_id": "15",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/15-server-type-auth-cache.patch",
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Scope the local server-type verdict cache (memory and disk) to the credential that observed it; do not cache a busy pool's 5xx as undetected.",
+      "rationale": "Rebased on upstream endpoint_memo_key/endpoint_disk_slot (the /models catalog memo keys): keyless probes keep the bare URL slot, string keys get a fingerprint slot, token sources without cache_identity get an in-process slot and no disk slot. Follow-up included (4 added lines, same function): a waterfall in which a leg answered 5xx and none matched returns None without writing the 300 s failure-TTL entry.",
+      "upstream_surfaces": [
+        "agent/model_metadata.py"
+      ],
+      "tests": [
+        "tests/agent/test_okengine_server_type_auth_scope.py"
+      ],
+      "retirement_criteria": "Retire when upstream keys detect_local_server_type by credential and does not memoize transient 5xx as a negative verdict.",
+      "conflict_risk": "medium",
+      "ownership_changes": {
+        "purpose": "1.0 keys the cache by endpoint memo; the port scopes it by credential and stops caching a busy pool's 5xx.",
+        "retirement_criteria": "Restated for credential keying and the 5xx case."
+      }
+    },
+    {
+      "original_id": "16",
+      "status": "retired",
+      "artifact": null,
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Avoid unsupported metadata endpoints based on detected server type.",
+      "rationale": "Performance-only: upstream's llama.cpp probe rewrite (autoload=false, proxy-200 miss, router launch-arg context) covers the correctness concerns; the remaining path memo only avoids extra 404s.",
+      "upstream_surfaces": [],
+      "tests": [],
+      "retirement_criteria": "Retire when upstream probes only server-supported endpoint shapes.",
+      "conflict_risk": "medium",
+      "retired_by": {
+        "kind": "decision",
+        "evidence": [
+          "okengine#1164 note 49479"
+        ]
+      }
+    },
+    {
+      "original_id": "17",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/17-qwen-coder-responses-api.patch",
+      "owner": "okengine-maintainers",
+      "classification": "temporary-compatibility",
+      "purpose": "Route custom-provider Qwen Coder models through the Responses transport.",
+      "rationale": "Narrowed: keep the model-name force (custom + qwen3-coder*/qwen-coder*, even against explicit Chat api_mode) and accept system-role input items in preflight. Dropped as absorbed: typed llama.cpp-compatible role items (_role_message_item always sets type; a contract test pins the converter). Dropped as no longer needed: the final-wire re-preflight in _open_codex_stream and its TTFB-watchdog test adapter (1.0's converter types every role item, including on the iteration-summary path that skips preflight), and the HTTP 400 shape diagnostics (diagnostic only; the api_request_error observer hook can carry them if wanted). The one upstream assertion that system is rejected (test_preflight_accepts_developer_role_and_omitted_instructions) is changed to assert typed acceptance, with a tool-role rejection kept.",
+      "upstream_surfaces": [
+        "agent/agent_init.py",
+        "agent/codex_responses_adapter.py",
+        "run_agent.py"
+      ],
+      "tests": [
+        "tests/agent/test_codex_responses_adapter.py",
+        "tests/agent/test_okengine_qwen_responses_transport.py"
+      ],
+      "retirement_criteria": "Retire when the fleet canaries stock Chat Completions or migrates to a named custom provider with api_mode: codex_responses, and upstream preflight accepts system-role items.",
+      "conflict_risk": "high",
+      "ownership_changes": {
+        "purpose": "Narrowed port (operator decision, note 49617).",
+        "retirement_criteria": "Ties retirement to the planned canary and to upstream preflight accepting system items."
+      }
+    },
+    {
+      "original_id": "18",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/18-cron-max-iterations.patch",
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Honor a bounded per-job maximum agent iteration count, reserve the last calls of a write-requiring run for its write tools, and never rewrite an existing SOUL.md.",
+      "rationale": "v1.0.7 has no per-job turn field and defaults agent.max_turns to unlimited, so a cron job's own max_iterations (an integer in [1, 90]; anything else fails closed before provider resolution) or the global cap bounded to 90 is the only lane bound. The okengine#945 write reserve offers only the lane's okengine write-server tools, with a system-placed directive, for the last min(3, max_iterations // 5) calls (none below 6) of an output_contract.completion == run job that has not written; prompt text cannot do this (hermes#44370). It reuses v1.0.7's step_callback(api_call_count, previous_tool_round), per-request agent.tools and ephemeral_system_prompt seams; OKENGINE_CRON_WRITE_RESERVE=off disables it. The v0.21.3 config-migration guards (steps 36/37/44) are retired: stamped homes run only steps above their stamp, unstamped homes run only LEGACY_KEY_STEPS, and step 44 is now _rewrite_stale_defaults with no guard parameter; the 50/3 delegation and 30/90 curator bounds are explicit values in OKEngine's config template instead.",
+      "upstream_surfaces": [
+        "cron/scheduler.py",
+        "hermes_cli/config.py"
+      ],
+      "tests": [
+        "tests/cron/test_okengine_turn_limit.py",
+        "tests/hermes_cli/test_config.py",
+        "tests/hermes_cli/test_okengine_soul_preservation.py"
+      ],
+      "retirement_criteria": "Retire the turn cap when upstream supports and enforces per-job iteration ceilings; retire the write reserve when upstream offers a per-run tool restriction near the iteration limit (or move it to an llm_request middleware plus pre_tool_call plugin once cron-plus fires are shown to bind cron.execution_identity and a negative fixture proves the plugin refuses a non-write call inside the reserve); retire the SOUL hunk if upstream stops rewriting legacy-template SOUL.md files.",
+      "conflict_risk": "high",
+      "ownership_changes": {
+        "purpose": "Patch 18 has carried the write reserve and SOUL preservation since v0.21; the text now says so.",
+        "retirement_criteria": "Separate criteria for the turn cap and the write reserve."
+      }
+    },
+    {
+      "original_id": "19",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/19-cron-receipt-hint.patch",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Require explicit terminal receipts for selected-item jobs.",
+      "rationale": "v1.0.7's cron hint has no contract awareness. The hint is split into prefix / SILENT / shared tail (FAILURE + RECURSION); a per-selected-item job gets a RECEIPT clause in place of SILENT that keeps v1.0's never-translate [SILENT] sentence. The generic hint stays byte-identical to upstream (tested), so prompt-cache stability is unchanged.",
+      "upstream_surfaces": [
+        "cron/scheduler_prompt.py"
+      ],
+      "tests": [
+        "tests/cron/test_okengine_receipt_hint.py"
+      ],
+      "retirement_criteria": "Retire if receipt guidance moves into a stable upstream extension hook.",
+      "conflict_risk": "medium",
+      "ownership_changes": {
+        "conflict_risk": "The hint is split into shared segments; the generic hint stays byte-identical upstream."
+      }
+    },
+    {
+      "original_id": "20",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/20-cron-evidence-scan-context.patch",
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Distinguish runtime evidence text from operator prompt overrides.",
+      "rationale": "The scanner moved from tools/cronjob_prompt_scan.py to cron/prompt_scan.py. sys_prompt_override is dropped by name from the loose assembled set, so attack-class taxonomy in injected evidence or skill text does not block a run (a blocked run writes no receipt and its input is re-selected). The raw job prompt stays on the strict set: the injected-data path already scanned it; skill-loaded jobs now do too, because the skill call site passes user_prompt (in v0.21.3 the patched condition was unreachable for skill jobs, which never passed user_prompt).",
+      "upstream_surfaces": [
+        "cron/prompt_scan.py",
+        "cron/scheduler_prompt.py"
+      ],
+      "tests": [
+        "tests/cron/test_okengine_evidence_scan_context.py",
+        "tests/tools/test_cronjob_tools.py"
+      ],
+      "retirement_criteria": "Retire when upstream scans prompt directives with equivalent provenance context.",
+      "conflict_risk": "medium"
+    },
+    {
+      "original_id": "21",
+      "status": "retired",
+      "artifact": null,
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Attach deployment and conversation attribution to Responses traffic.",
+      "rationale": "v1.0.7 offers model.default_headers (client-level, every wire, ${VAR} expansion) for the static client id and llm_request middleware for per-request X-Client-Id / X-Conversation-Id / X-Oneshot on codex_responses. The okengine-responses-attribution plugin (plugins.enabled) plus the config template replace the codex_runtime.py patch. Accepted limits, each tested: middleware is fail-open (agent/turn_api_request.py:174-177), the iteration summary call (_codex_summary_attempt) skips middleware and carries only the static client id, and safe workers load no plugins.",
+      "upstream_surfaces": [],
+      "tests": [],
+      "retired_by": {
+        "kind": "adapter",
+        "evidence": [
+          "overlays/hermes-v1.0.7/plugins/okengine-responses-attribution/__init__.py",
+          "overlays/hermes-v1.0.7/plugins/okengine-responses-attribution/plugin.yaml",
+          "overlays/hermes-v1.0.7/tests/test_responses_attribution_contract.py",
+          "overlays/hermes-v1.0.7/tests/test_plugin_validate_contract.py"
+        ]
+      },
+      "retirement_criteria": "Retire if upstream provides configurable equivalent attribution headers.",
+      "conflict_risk": "high"
+    },
+    {
+      "original_id": "22",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/09-22-cron-mcp-scope.patch",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Block a cron fire before agent spend when an MCP server the lane names has no live session offering tools.",
+      "rationale": "Stricter layer over upstream's _empty_requested_mcp_toolsets (kept as is). Closes its five gaps: runs even with cron.preflight false; counts configured-but-disabled and okengine* servers; a connected-once server without a session (reconnecting or parked) fails, reversing upstream's #112871 fail-open; a discovery exception is fatal; a lazy schema-cache registration must connect. Reads tools.mcp.manager private state (_store, _resolve_server_key, _ensure_lazy_server_connected).",
+      "upstream_surfaces": [
+        "cron/okengine_mcp_scope.py",
+        "cron/scheduler.py"
+      ],
+      "tests": [
+        "tests/cron/test_cron_mcp_toolset_empty_block.py",
+        "tests/cron/test_okengine_mcp_scope.py",
+        "tests/cron/test_scheduler.py"
+      ],
+      "retirement_criteria": "Retire if upstream validates every job-named MCP surface for a live session before agent construction, without a config opt-out.",
+      "conflict_risk": "high",
+      "ownership_changes": {
+        "purpose": "1.0's own check fails open on reconnecting servers; the port blocks any named server without a live session.",
+        "retirement_criteria": "Adds 1.0's cron.preflight opt-out, which the port does not honor."
+      }
+    },
+    {
+      "original_id": "23",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/23-mcp-registry-recovery.patch",
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Make an unrecovered loss of an advertised MCP tool, or a terminal okengine-read/okengine-write transport failure, a failed cron run (failed run_job result plus a usage_audit error row).",
+      "rationale": "Reduced port (23a + 23b; 23c check_fn diagnostics dropped by the operator). Recovery is upstream's: 1.0 revives parked tools on demand (tools/mcp/manager.py try_revive_parked_tool), so the carried recover_missing_mcp_tool republish is dropped. Upstream never turns a failed revival or a transport outage into a run status, and its post_tool_call hook only offers prose, so Hermes-side structural emitters stay carried: the failed-revival return in tools/calls.py (which also covers the reconnected-but-not-registered branch, its only caller), ToolRegistry.dispatch Unknown tool for mcp__*, and five transport points (transport breaker, no session, non-reauth strike, unrecovered RPC, write session expiry whose reconnect failed). run_conversation keeps the advertised-name filter (now also names advertised at turn start) and one interrupt; run_job raises a named integrity error before the generic verdict via cron.scheduler_turn_verdict.mcp_integrity_error.",
+      "upstream_surfaces": [
+        "agent/conversation_loop.py",
+        "cron/scheduler.py",
+        "cron/scheduler_turn_verdict.py",
+        "tools/calls.py",
+        "tools/mcp/handlers.py",
+        "tools/mcp/policy.py",
+        "tools/mcp_registry_loss_telemetry.py",
+        "tools/mcp_transport_failure_telemetry.py",
+        "tools/registry.py"
+      ],
+      "tests": [
+        "tests/agent/test_okengine_mcp_registry_loss_turn.py",
+        "tests/cron/test_okengine_mcp_run_status.py",
+        "tests/tools/mcp/test_okengine_mcp_registry_loss.py",
+        "tests/tools/mcp/test_okengine_mcp_transport_failure.py"
+      ],
+      "retirement_criteria": "Retire when upstream gives a scheduled run a structured, non-prose failure for an advertised tool lost after bounded revival and for a terminal MCP transport failure.",
+      "conflict_risk": "high",
+      "ownership_changes": {
+        "purpose": "Republication dropped (1.0 keeps parked tools); the patch now only makes loss and transport failure fatal.",
+        "retirement_criteria": "Restated for the narrowed scope."
+      }
+    },
+    {
+      "original_id": "24",
+      "status": "retired",
+      "artifact": null,
+      "owner": "okengine-maintainers",
+      "classification": "temporary-compatibility",
+      "purpose": "Expose selected cron tools directly to DeepSeek V4.1 Flash while preserving fail-closed bridge semantics for other sessions.",
+      "rationale": "Replaced by configuration: with tools.tool_search.enabled off (OKEngine's config template sets \"off\"), v1.0.7's only Tool Search assembly call (tools/schemas.py:366-369, the sole caller of tools.deferral.assemble_tool_defs) is skipped, so no tool_search/tool_describe/tool_call bridge is offered and the patch's ContextVar bypass has nothing to bypass. A deployment-validate rule (engine side) must FAIL when a DeepSeek Flash lane runs with tool_search not off.",
+      "upstream_surfaces": [],
+      "tests": [],
+      "retirement_criteria": "Retire when the supported DeepSeek production endpoint reliably emits one local bridge invocation per tool call or supports validated strict schemas for the bridge.",
+      "conflict_risk": "high",
+      "retired_by": {
+        "kind": "adapter",
+        "evidence": [
+          "config/config.yaml.template",
+          "scripts/cron/deployment_checks.py",
+          "tests/cron/test_deployment_checks_edges.py"
+        ]
+      }
+    },
+    {
+      "original_id": "25",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/25-mcp-cron-plus-runner-child.patch",
+      "owner": "okengine-maintainers",
+      "classification": "upstream-candidate",
+      "purpose": "Keep cron-plus runner processes out of the stdio MCP child-PID delta so MCP connect cleanup cannot kill them.",
+      "rationale": "cron-plus runners are direct gateway children (its ticker Popens <plugins>/cron-plus/runner.py); one spawned during a stdio MCP connect lands in the delta and is reaped with that server (okengine#1010). 1.0 keeps the same delta mechanism and marker tuple, so the marker now goes straight into tools/mcp/runtime.py _NON_MCP_CHILD_CMDLINE_MARKERS instead of the old cross-module rebind in the discovery module (now a generated shim). With C1 option (a) the runner executes agent turns in-process, so a reaped runner would also kill an in-flight turn: the intent holds and matters more.",
+      "upstream_surfaces": [
+        "tools/mcp/runtime.py"
+      ],
+      "tests": [
+        "tests/tools/test_okengine_mcp_cron_plus_child.py"
+      ],
+      "retirement_criteria": "Retire when upstream excludes plugin-spawned non-MCP children from the stdio spawn delta (for example by tracking the SDK-spawned process directly), or when cron-plus no longer spawns runners as direct gateway children.",
+      "conflict_risk": "low",
+      "ownership_changes": {
+        "retirement_criteria": "Wording only; the condition is unchanged."
+      }
+    },
+    {
+      "original_id": "26",
+      "status": "ported",
+      "artifact": "patches/target-v1.0.7/26-cron-run-in-process.patch",
+      "owner": "okengine-maintainers",
+      "classification": "permanent-product-differentiation",
+      "purpose": "Let the cron-plus runner execute an agent job's turn in its own process.",
+      "rationale": "v1.0 submits every agent job to the gateway by id, and the gateway refuses ids that are not in the native store (not_found). run_job(run_in_process=True) skips that submission (operator decision C1 option a).",
+      "upstream_surfaces": [
+        "cron/scheduler.py"
+      ],
+      "tests": [
+        "tests/cron/test_okengine_cron_prompt_gates.py",
+        "tests/cron/test_okengine_run_in_process.py"
+      ],
+      "retirement_criteria": "Retire when upstream lets an external scheduler run jobs that are not in the native store.",
+      "conflict_risk": "medium",
+      "introduced_for_target": true
+    }
+  ]
+}

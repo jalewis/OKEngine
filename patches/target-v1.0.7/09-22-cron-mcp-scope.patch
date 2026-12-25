@@ -1,0 +1,515 @@
+diff --git a/cron/okengine_mcp_scope.py b/cron/okengine_mcp_scope.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4de013b9a73341bb96b70fa975c6df026249e6ca
+--- /dev/null
++++ b/cron/okengine_mcp_scope.py
+@@ -0,0 +1,108 @@
++"""OKEngine carried patch 09-22: per-lane MCP scope and required-surface verification for cron.
++
++09: an agent cron turn initializes only the MCP servers its resolved ``enabled_toolsets`` names (an
++explicit empty list names none). Under ``run_job(run_in_process=True)`` the turn runs in the calling
++scheduler process, so unscoped discovery would connect every configured server there.
++
++22: every MCP server the lane names is REQUIRED. Before any agent spend, each one must have a live
++session and offer tools for this profile, or the fire is blocked. This is a stricter layer over
++upstream's ``_empty_requested_mcp_toolsets`` (which stays in place): it runs even with
++``cron.preflight: false``, counts configured-but-disabled servers and unconfigured ``okengine*``
++surfaces, treats a reconnecting server as unavailable, makes a discovery failure fatal, and connects
++a ``lazy: true`` server instead of trusting its schema-cache registration.
++"""
++from __future__ import annotations
++
++import logging
++from typing import Iterable, Optional
++
++logger = logging.getLogger(__name__)
++
++_RESERVED_PREFIX = "okengine"
++
++
++def _known_server_names(cfg: dict) -> set[str]:
++    from tools.toolsets import enabled_mcp_server_names
++
++    cfg = cfg if isinstance(cfg, dict) else {}
++    known = set(enabled_mcp_server_names(cfg))
++    configured = cfg.get("mcp_servers")
++    if isinstance(configured, dict):
++        known.update(str(name) for name in configured)
++    return known
++
++
++def _server_for(name: str, known: set[str]) -> Optional[str]:
++    """The MCP server an ``enabled_toolsets`` entry names (bare or ``mcp-<server>``), else None."""
++    if name in known or name.startswith(_RESERVED_PREFIX):
++        return name
++    if name.startswith("mcp-"):
++        bare = name[len("mcp-"):]
++        if bare in known or bare.startswith(_RESERVED_PREFIX):
++            return bare
++    return None
++
++
++def required_mcp_servers(enabled_toolsets: Iterable[str], cfg: dict) -> list[str]:
++    """Bare names of the MCP servers a lane names, in order, without duplicates. Every one is
++    required: a configured-but-disabled server and an unconfigured ``okengine*`` surface included."""
++    known = _known_server_names(cfg)
++    required: list[str] = []
++    for entry in enabled_toolsets:
++        server = _server_for(str(entry), known)
++        if server is not None and server not in required:
++            required.append(server)
++    return required
++
++
++def _not_live(server: str) -> bool:
++    """True when this profile's connection to *server* exists but has no session: reconnecting or
++    parked (gap c), or a ``lazy: true`` server registered from the schema cache only that cannot be
++    connected now (gap e; it is connected here, on demand). A server without a connection record is
++    judged by its tools alone, as in the v0.21.3 series."""
++    from tools.mcp import manager
++
++    with manager._store.lock:
++        key = manager._resolve_server_key(server)
++        srv = manager._store.servers.get(key)
++        lazy = key in manager._store.lazy_configs
++    if srv is not None and srv.session is not None:
++        return False
++    if lazy:
++        return not manager._ensure_lazy_server_connected(server)
++    return srv is not None
++
++
++def _offers_tools(server: str, discovered: list[str]) -> bool:
++    from tools.mcp.schema import MCP_TOOL_NAME_PREFIX, sanitize_mcp_name_component
++    from tools.registry import registry
++    from tools.toolsets import resolve_toolset
++
++    # The server's toolset is the ownership map: a name clamped past 64 chars loses its prefix.
++    if any(registry.get_entry(name) for name in resolve_toolset(server)):
++        return True
++    prefix = f"{MCP_TOOL_NAME_PREFIX}{sanitize_mcp_name_component(server)}__"
++    return any(str(name).startswith(prefix) for name in discovered)
++
++
++def init_lane_mcp_tools(job_id: str, enabled_toolsets: list[str], cfg: dict) -> list[str]:
++    """Discover only the lane's MCP servers; raise ``RuntimeError`` when a required one is absent."""
++    required = required_mcp_servers(enabled_toolsets or [], cfg)
++    if not required:
++        # Explicit empty, built-in-only, or ``no_mcp``: no server is started for this lane.
++        return []
++    try:
++        from tools.mcp.manager import discover_mcp_tools
++        discovered = list(discover_mcp_tools(required) or [])
++    except Exception as exc:
++        raise RuntimeError(
++            f"Job '{job_id}' requires MCP server(s) {required}, but discovery failed: {exc}") from exc
++    if discovered:
++        logger.info("Job '%s': %d MCP tool(s) available", job_id, len(discovered))
++    absent = [server for server in required
++              if _not_live(server) or not _offers_tools(server, discovered)]
++    if absent:
++        raise RuntimeError(
++            f"Job '{job_id}' requires MCP server(s) {absent}, but they have no live session offering "
++            "tools for this profile (not configured, disabled, not connected, or reconnecting)")
++    return discovered
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index 19e217ec4b4a662e3281b11a47d66c0144e1521b..61385fef6cf0a77f861b4bf24d8fb6db0458a945 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -440,29 +440,13 @@ def _resolve_cron_disabled_toolsets(cfg: dict) -> list[str]:
+ 
+ 
+ def _merge_mcp_into_per_job_toolsets(per_job: list[str], cfg: dict) -> list[str]:
+-    """Layer enabled MCP servers onto a per-job ``enabled_toolsets`` allowlist (else a per-job list
+-    silently drops every MCP server). Mirrors ``_get_platform_tools``: ``no_mcp`` sentinel -> none
+-    (stripped); any MCP server already listed -> allowlist, add nothing; else union all enabled."""
+-    result = [t for t in per_job if t != "no_mcp"]
+-    if "no_mcp" in per_job:
+-        return result
+-    # lazy: avoid heavy hermes_cli import at module load; shares MCP-membership with gateway/CLI
+-    from tools.toolsets import enabled_mcp_server_names
+-    enabled_mcp = enabled_mcp_server_names(cfg)
+-    # A job names an MCP server by its TOOLSET name (``mcp-<server>``) or by the bare alias the
+-    # registry registers for it; compare against BOTH, or a job that named one server never matched
+-    # and the fallback below unioned EVERY enabled server into its allowlist (#141468).
+-    # A server that is CONFIGURED but disabled still counts as named: it is the user's selection, it
+-    # stays off, and it must not fall through to every enabled server either - the same rule the
+-    # interactive resolver follows (hermes_cli.tools_config._merge_mcp_servers).
+-    configured = cfg.get("mcp_servers") if isinstance(cfg.get("mcp_servers"), dict) else {}
+-    known = enabled_mcp | {str(name) for name in configured}
+-    if set(result) & (known | {f"mcp-{name}" for name in known}):
+-        return result
+-    for name in sorted(enabled_mcp):
+-        if name not in result:
+-            result.append(name)
+-    return result
++    """A per-job allowlist is authoritative; strip only the ``no_mcp`` sentinel (OKEngine 09).
++
++    Upstream unions every enabled MCP server into a list that names none, so a built-in-only lane
++    would receive every configured server (write servers included). Globally enabled servers belong
++    in the inherited cron-platform setting, not in a job that selected only built-in tools.
++    """
++    return [t for t in per_job if t != "no_mcp"]
+ 
+ 
+ def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str]:
+@@ -484,6 +468,11 @@ def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str]:
+     """
+     per_job = job.get("enabled_toolsets")
+     if per_job is not None:
++        # OKEngine 09: a malformed allowlist (a string, a dict, a blank or non-string name) is refused
++        # rather than read as a different selection.
++        if not isinstance(per_job, list) or any(
++                not isinstance(name, str) or not name.strip() for name in per_job):
++            raise RuntimeError("Cron enabled_toolsets must be an explicit list of nonempty names")
+         if not per_job:
+             # Explicit zero: no toolsets at all — no MCP merge either, else every enabled server
+             # would ride back in and widen the allowlist the operator just emptied (#82010).
+@@ -1754,21 +1743,12 @@ def _load_credential_pool(runtime: dict, job_id: str):
+     return None
+ 
+ 
+-def _init_cron_mcp_tools(job_id: str) -> None:
+-    """Register MCP servers for the agent's tool registry. Idempotent across ticks; non-fatal so a
+-    broken MCP server never kills a working job."""
+-    try:
+-        # Initialize MCP servers so configured mcp_servers are available to the agent's tool registry before
+-        # AIAgent is constructed. Without this, cron jobs never saw any MCP tools — only the gateway / CLI
+-        # paths called discover_mcp_tools() at startup. Idempotent: subsequent ticks short-circuit on
+-        # already-connected servers inside register_mcp_servers(). Non-fatal on failure: a broken MCP server
+-        # shouldn't kill an otherwise-working cron job. See #4219.
+-        from tools.mcp.manager import discover_mcp_tools
+-        _mcp_tools = discover_mcp_tools()
+-        if _mcp_tools:
+-            logger.info("Job '%s': %d MCP tool(s) available", job_id, len(_mcp_tools))
+-    except Exception as _mcp_exc:
+-        logger.warning("Job '%s': MCP initialization failed (non-fatal): %s", job_id, _mcp_exc)
++def _init_cron_mcp_tools(job_id: str, enabled_toolsets: list[str], cfg: dict) -> list[str]:
++    """Register the lane's MCP servers for the agent's tool registry (OKEngine 09-22): only the
++    servers ``enabled_toolsets`` names are started, and a named server that is not live with tools
++    raises (``cron.okengine_mcp_scope``). Idempotent across ticks."""
++    from cron.okengine_mcp_scope import init_lane_mcp_tools
++    return init_lane_mcp_tools(job_id, enabled_toolsets, cfg)
+ 
+ 
+ def _open_cron_session_db(job: dict):
+@@ -2314,6 +2294,7 @@ class _CronAgentSetup:
+     fallback_model: Any = None
+     credential_pool: Any = None
+     fallback_notice: Optional[str] = None
++    enabled_toolsets: Optional[list] = None  # OKEngine 09-22: resolved once, before MCP init
+ 
+ 
+ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
+@@ -2347,8 +2328,16 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
+     # onto the global chain by a 5xx/429 either.
+     setup.fallback_model = _job_fallback_chain(job, _cfg)
+     setup.credential_pool = _load_credential_pool(setup.runtime, job_id)
++    # OKEngine 09-22: resolve the allowlist once (a resolution failure raises: fail closed), then
++    # start only the lane's MCP servers. A named server without a live session offering tools
++    # blocks the fire before any agent spend, whatever ``cron.preflight`` says.
++    setup.enabled_toolsets = _resolve_cron_enabled_toolsets(job, _cfg)
+     # MCP servers must be registered before AIAgent is constructed.
+-    _init_cron_mcp_tools(job_id)
++    try:
++        _init_cron_mcp_tools(job_id, setup.enabled_toolsets, _cfg)
++    except RuntimeError as exc:
++        setup.blocked = _blocked_config_result(job_id, job_name, str(exc))
++        return setup
+     # Only now can a requested MCP toolset be judged: its alias is process-global but its tools live
+     # in this profile's registry overlay, and quiet_mode hides the empty resolution (#109050).
+     if _cron_preflight_enabled(_cfg):
+@@ -2384,7 +2373,9 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
+         openrouter_min_coding_score=(_cfg.get("openrouter") or {}).get("min_coding_score"),
+         # OKEngine 03: a failed collection script is already quoted in the prompt. The agent only
+         # reports it; an explicit empty allowlist denies *all* tools, MCP writers included.
+-        enabled_toolsets=[] if report_only else _resolve_cron_enabled_toolsets(job, _cfg),
++        enabled_toolsets=[] if report_only else (
++            setup.enabled_toolsets if setup.enabled_toolsets is not None
++            else _resolve_cron_enabled_toolsets(job, _cfg)),
+         disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg),
+         quiet_mode=True,
+         # Project context files only with a configured workdir; SOUL.md always.
+diff --git a/tests/cron/test_cron_mcp_toolset_empty_block.py b/tests/cron/test_cron_mcp_toolset_empty_block.py
+index a484e4f762b3d2824da210696a144c026bf85f92..17605832d307889a715b30842965bc32bbf73dca 100644
+--- a/tests/cron/test_cron_mcp_toolset_empty_block.py
++++ b/tests/cron/test_cron_mcp_toolset_empty_block.py
+@@ -146,9 +146,9 @@ def _park_notion(home, *, ever_connected: bool, park_reason=None):
+     _mcp_store.servers[key] = server
+     return lambda: _mcp_store.servers.pop(key, None)
+ 
+-def test_requested_mcp_server_reconnecting_runs_without_its_tools(tmp_path):
+-    """A server that connected in this process and is parked/self-probing after a network blip
+-    is recoverable: the job runs with the tools that did resolve instead of blocking (#112871)."""
++def test_requested_mcp_server_reconnecting_blocks(tmp_path):
++    """OKEngine 09-22: a server the job names is required, so a reconnecting one blocks the fire
++    instead of running it without that server's tools (upstream fails open here, #112871)."""
+     undo = _park_notion(tmp_path, ever_connected=True)
+     try:
+         (success, _output, _final, error), agent_built = _run(
+@@ -156,8 +156,9 @@ def test_requested_mcp_server_reconnecting_runs_without_its_tools(tmp_path):
+     finally:
+         undo()
+ 
+-    assert agent_built is True
+-    assert success is True and error is None
++    assert agent_built is False
++    assert success is False
++    assert error is not None and "[blocked_config]" in error and "notion" in error
+ 
+ def test_requested_mcp_server_never_connected_still_blocks(tmp_path):
+     """A parked server that never connected here (bad URL, wrong credentials) keeps the block."""
+diff --git a/tests/cron/test_okengine_mcp_scope.py b/tests/cron/test_okengine_mcp_scope.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7167a6f17ebaac9a8e0ce5f3afdf59d749611162
+--- /dev/null
++++ b/tests/cron/test_okengine_mcp_scope.py
+@@ -0,0 +1,230 @@
++"""OKEngine carried patch 09-22: cron's per-lane MCP scope, and required MCP surfaces verified before
++agent spend.
++
++09: only the servers a lane's resolved ``enabled_toolsets`` names are started (explicit empty and
++built-in-only lanes start none), and no enabled server is unioned into an explicit list.
++22: every named server must have a live session offering tools, or the fire is blocked. It closes
++five gaps in upstream's ``_empty_requested_mcp_toolsets``: (a) it cannot be disabled, (b) it counts
++disabled and ``okengine*`` servers, (c) a reconnecting server fails, (d) a discovery failure is fatal,
++(e) a lazy cache registration must connect.
++"""
++from types import SimpleNamespace
++from unittest.mock import create_autospec, patch
++
++import pytest
++
++import cron.scheduler as scheduler
++from cron import okengine_mcp_scope as scope
++from cron.scheduler import _init_cron_mcp_tools, _resolve_cron_enabled_toolsets
++from cron.scheduler_preflight import _empty_requested_mcp_toolsets
++from tests.cron import okengine_cron_harness as harness
++from tools.mcp import manager
++
++CFG = {"mcp_servers": {
++    "okengine-read": {"url": "http://127.0.0.1:9001"},
++    "okengine-write": {"url": "http://127.0.0.1:9002"},
++    "okengine-write-domain-enrichment-classification-worker": {"command": "python", "args": ["w.py"]},
++    "unrelated": {"url": "http://127.0.0.1:9003"},
++    "switched-off": {"url": "http://127.0.0.1:9004", "enabled": False},
++}}
++
++
++@pytest.fixture
++def discover(monkeypatch):
++    """A recording stand-in for ``discover_mcp_tools``: returns ``tools`` (or raises ``error``)."""
++    state = {"calls": [], "tools": [], "error": None}
++
++    def fake(allowed_mcp_names=None):
++        state["calls"].append(allowed_mcp_names)
++        if state["error"] is not None:
++            raise state["error"]
++        return list(state["tools"])
++
++    monkeypatch.setattr(manager, "discover_mcp_tools", fake)
++    return state
++
++
++@pytest.fixture
++def mcp_store(monkeypatch):
++    """Put fake server tasks in the real MCP runtime store, under the key the manager resolves."""
++    def put(name, *, session=True, ever_connected=True, lazy_config=None):
++        key = manager._resolve_server_key(name)
++        srv = SimpleNamespace(session=object() if session else None, _ever_connected=ever_connected,
++                              _park_reason=None, _task=None)
++        monkeypatch.setitem(manager._store.servers, key, srv)
++        if lazy_config is not None:
++            monkeypatch.setitem(manager._store.lazy_configs, key, lazy_config)
++        return srv
++    return put
++
++
++@pytest.fixture
++def toolsets(monkeypatch):
++    """Server toolsets as registered in this profile: ``{server: [tool names]}``."""
++    owned: dict = {}
++    monkeypatch.setattr("tools.toolsets.resolve_toolset",
++                        lambda name, *a, **k: list(owned.get(name, [])))
++    monkeypatch.setattr("tools.registry.registry.get_entry",
++                        lambda name, **k: object() if any(name in v for v in owned.values()) else None)
++    return owned
++
++
++# ---- 09: allowlist resolution ----------------------------------------------------------------
++
++def test_explicit_empty_and_no_mcp_never_inherit_configured_servers(discover):
++    assert _resolve_cron_enabled_toolsets({"enabled_toolsets": []}, CFG) == []
++    assert _resolve_cron_enabled_toolsets({"enabled_toolsets": ["no_mcp"]}, CFG) == []
++    assert _init_cron_mcp_tools("empty", [], CFG) == []
++    assert discover["calls"] == [], "a lane that names no MCP server must not start any"
++
++
++def test_builtin_only_allowlist_does_not_add_global_read_or_write(discover):
++    assert _resolve_cron_enabled_toolsets({"enabled_toolsets": ["terminal"]}, CFG) == ["terminal"]
++    assert _resolve_cron_enabled_toolsets(
++        {"enabled_toolsets": ["terminal", "okengine-read"]}, CFG) == ["terminal", "okengine-read"]
++    assert _init_cron_mcp_tools("local", ["terminal", "file"], CFG) == []
++    assert discover["calls"] == []
++
++
++@pytest.mark.parametrize("value", ["okengine-read", [None], [""], ["  "], [42], {}, {"a": 1}, 7])
++def test_malformed_job_allowlist_is_refused(value):
++    with pytest.raises(RuntimeError, match="explicit list"):
++        _resolve_cron_enabled_toolsets({"enabled_toolsets": value}, CFG)
++
++
++def test_unset_allowlist_still_uses_the_platform_resolver():
++    """``None`` is how Hermes stores 'not set' (cron/jobs.py): it reads the cron-platform setting."""
++    with patch("tools.toolsets._get_platform_tools", autospec=True, return_value={"web", "file"}):
++        assert _resolve_cron_enabled_toolsets({"enabled_toolsets": None}, CFG) == ["file", "web"]
++
++
++def test_discovery_receives_only_the_lanes_servers(discover, mcp_store, toolsets):
++    discover["tools"] = ["mcp__okengine_read__get_page"]
++    toolsets["okengine-read"] = ["mcp__okengine_read__get_page"]
++    mcp_store("okengine-read")
++    assert _init_cron_mcp_tools("reader", ["terminal", "mcp-okengine-read"], CFG) == [
++        "mcp__okengine_read__get_page"]
++    assert discover["calls"] == [["okengine-read"]], (
++        "discovery filters bare server names, so `mcp-<server>` must be normalized")
++
++
++def test_mcp_prefix_for_an_unknown_non_reserved_server_names_no_server(discover):
++    """``mcp-<x>`` resolves to a server only when ``<x>`` is configured or reserved (``okengine*``):
++    a stray ``mcp-`` entry is neither started nor required, and does not mask a real one."""
++    assert scope.required_mcp_servers(["mcp-not-configured", "mcp-okengine-read"], CFG) == [
++        "okengine-read"]
++    assert _init_cron_mcp_tools("stray", ["terminal", "mcp-not-configured"], CFG) == []
++    assert discover["calls"] == [], "an unknown mcp- entry must not start any MCP server"
++
++
++# ---- 22: required surfaces --------------------------------------------------------------------
++
++def test_live_required_server_with_tools_passes(discover, mcp_store, toolsets):
++    toolsets["okengine-write"] = ["mcp__okengine_write__create_entity"]
++    mcp_store("okengine-write")
++    assert _init_cron_mcp_tools("writer", ["okengine-write"], CFG) == []
++
++
++def test_registered_tools_without_a_connection_record_pass(discover, toolsets):
++    """No connection record (tools registered another way): judged by its tools, as in v0.21.3."""
++    toolsets["okengine-read"] = ["mcp__okengine_read__get_page"]
++    assert _init_cron_mcp_tools("reader", ["okengine-read"], CFG) == []
++
++
++def test_hashed_physical_tool_satisfies_its_exact_server_toolset(discover, mcp_store, toolsets):
++    server = "okengine-write-domain-enrichment-classification-worker"
++    physical = "mcp__okengine_write_domain_enrichment_classification_wo_371f8f3a"
++    discover["tools"] = [physical]
++    toolsets[server] = [physical]
++    mcp_store(server)
++    assert _init_cron_mcp_tools("long-writer", [server], CFG) == [physical]
++
++
++def test_unrelated_connected_server_cannot_satisfy_required_reader(discover, mcp_store, toolsets):
++    discover["tools"] = ["mcp__unrelated__search"]
++    toolsets["unrelated"] = ["mcp__unrelated__search"]
++    mcp_store("unrelated")
++    mcp_store("okengine-read")
++    with pytest.raises(RuntimeError, match=r"\['okengine-read'\]"):
++        _init_cron_mcp_tools("reader", ["okengine-read"], CFG)
++
++
++def test_one_required_surface_does_not_cover_another(discover, mcp_store, toolsets):
++    toolsets["okengine-read"] = ["mcp__okengine_read__get_page"]
++    mcp_store("okengine-read")
++    with pytest.raises(RuntimeError, match=r"\['okengine-write'\]"):
++        _init_cron_mcp_tools("writer", ["okengine-read", "okengine-write"], CFG)
++
++
++def test_gap_b_disabled_and_unconfigured_okengine_servers_are_required(discover, mcp_store, toolsets):
++    with pytest.raises(RuntimeError, match=r"\['switched-off'\]"):
++        _init_cron_mcp_tools("off", ["switched-off"], CFG)
++    with pytest.raises(RuntimeError, match=r"\['okengine-write'\]"):
++        _init_cron_mcp_tools("writer", ["okengine-write"], {})
++    assert scope.required_mcp_servers(["file", "okengine-x", "mcp-switched-off", "unrelated"], CFG) == [
++        "okengine-x", "switched-off", "unrelated"]
++
++
++def test_gap_b_upstream_check_ignores_the_disabled_server(monkeypatch):
++    """The baseline this patch tightens: upstream counts enabled servers only."""
++    monkeypatch.setattr("tools.toolsets.resolve_toolset", lambda name, *a, **k: [])
++    assert _empty_requested_mcp_toolsets({"enabled_toolsets": ["switched-off"]}, CFG) is None
++
++
++def test_gap_c_reconnecting_required_server_blocks(discover, mcp_store, toolsets):
++    toolsets["okengine-write"] = ["mcp__okengine_write__create_entity"]   # tools still registered
++    mcp_store("okengine-write", session=False, ever_connected=True)
++    assert manager.mcp_server_reconnecting("okengine-write"), "fixture must look like #112871's case"
++    with pytest.raises(RuntimeError, match="reconnecting"):
++        _init_cron_mcp_tools("writer", ["okengine-write"], CFG)
++
++
++def test_gap_d_discovery_failure_is_fatal_for_a_required_server(discover):
++    discover["error"] = OSError("disposable disconnect")
++    with pytest.raises(RuntimeError, match="discovery failed"):
++        _init_cron_mcp_tools("reader", ["okengine-read"], CFG)
++    assert _init_cron_mcp_tools("local", ["terminal"], CFG) == [], "no server named, nothing to fail"
++
++
++def test_gap_e_lazy_cache_registration_must_connect(monkeypatch, discover, mcp_store, toolsets):
++    toolsets["okengine-read"] = ["mcp__okengine_read__get_page"]          # registered from the cache
++    monkeypatch.setitem(manager._store.lazy_configs, manager._resolve_server_key("okengine-read"),
++                        {"url": "http://127.0.0.1:9001", "lazy": True})
++    connect = create_autospec(manager._ensure_lazy_server_connected, return_value=False)
++    monkeypatch.setattr(manager, "_ensure_lazy_server_connected", connect)
++    with pytest.raises(RuntimeError, match=r"\['okengine-read'\]"):
++        _init_cron_mcp_tools("reader", ["okengine-read"], CFG)
++    connect.assert_called_once_with("okengine-read")
++    connect.return_value = True
++    assert _init_cron_mcp_tools("reader", ["okengine-read"], CFG) == []
++
++
++# ---- through run_job(run_in_process=True) ---------------------------------------------------------
++
++def _lane(**extra):
++    return {"id": "mcp-lane", "name": "MCP lane", "prompt": "Work the lane", "model": "fixture-model",
++            "schedule_display": "manual", **extra}
++
++
++def test_gap_a_required_check_runs_with_preflight_disabled(monkeypatch, tmp_path):
++    seen = []
++    agent_cls = harness.install(
++        monkeypatch, tmp_path, config={"cron": {"preflight": False}, **CFG},
++        discover=lambda allowed_mcp_names=None: seen.append(allowed_mcp_names) or [])
++    success, doc, _final, error = harness.run(_lane(enabled_toolsets=["file", "okengine-write"]))
++    assert success is False and "okengine-write" in error
++    assert scheduler.BLOCKED_CONFIG_MARKER in error or scheduler.BLOCKED_CONFIG_SILENT_MARKER in error
++    assert agent_cls.built == [], "a blocked fire must not build an agent"
++    assert seen == [["okengine-write"]], "the runner process starts only the lane's servers"
++
++
++def test_builtin_lane_runs_in_process_without_starting_mcp(monkeypatch, tmp_path):
++    seen = []
++    agent_cls = harness.install(
++        monkeypatch, tmp_path, config=CFG,
++        discover=lambda allowed_mcp_names=None: seen.append(allowed_mcp_names) or [])
++    success, _doc, final, error = harness.run(_lane(enabled_toolsets=["file"]))
++    assert (success, final, error) == (True, "lane done", None)
++    assert seen == []
++    (agent,) = agent_cls.built
++    assert agent.kwargs["enabled_toolsets"] == ["file"]
+diff --git a/tests/cron/test_scheduler.py b/tests/cron/test_scheduler.py
+index d0e5708da8d892a2973d85fca13885df3854e5ab..01034cf1bafa4020e6b4c86990e307dca5ee6715 100644
+--- a/tests/cron/test_scheduler.py
++++ b/tests/cron/test_scheduler.py
+@@ -143,10 +143,10 @@ class TestPerJobToolsetMcpMerge:
+     def _enabled_names(self):
+         return {"finnhub", "playwright", "string_enabled"}
+ 
+-    def test_native_only_list_gets_all_enabled_mcp_servers(self):
++    def test_native_only_list_gets_no_mcp_servers(self):
++        # OKEngine 09: an explicit per-job list is authoritative; no enabled server is unioned in.
+         result = _merge_mcp_into_per_job_toolsets(["web", "terminal"], self.CFG)
+-        assert result[:2] == ["web", "terminal"]
+-        assert set(result) == {"web", "terminal"} | self._enabled_names()
++        assert result == ["web", "terminal"]
+ 
+     def test_explicit_mcp_name_is_treated_as_allowlist(self):
+         # User named one server -> add nothing further.

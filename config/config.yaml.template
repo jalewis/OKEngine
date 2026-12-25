@@ -1,0 +1,213 @@
+# OKEngine deployment overrides for ~/.hermes/config.yaml.
+#
+# Copy this file to a pack's .hermes-data/config.yaml, then fill the model,
+# provider, token, and local endpoint placeholders for that deployment.
+# The generated pack's docker-compose mounts ./.hermes-data at /opt/data and the
+# pack root at /opt/vault inside the gateway container.
+
+model:
+  # Default for interactive sessions AND every cron lane that doesn't override it. Lanes CAN
+  # override per job (extensions via `model:` in the manifest; engine/pack crons in the job
+  # def) — point a cheap lane (glossary) at a free model and a reasoning lane (predictions
+  # grading) at a strong one. Which model for which task: docs/model-selection.md.
+  # Ships free-first: a capable free NVIDIA Nemotron (120B/12B-active MoE, 1M context).
+  # All models here are OpenRouter — set OPENROUTER_API_KEY in the pack .env. A `:free` tier
+  # is rate-limited, so the fallback chain below catches a rate-limit/error.
+  default: nvidia/nemotron-3-super-120b-a12b:free
+  provider: openrouter
+
+  # Output budget for ONE turn. LEAVE THIS SET (okengine#478). Unset, Hermes sends
+  # max_tokens = the whole context window, which authorises a single generation of tens of
+  # thousands of tokens. Measured on a live agent lane: one turn ran ~42,000 output tokens
+  # over 14 minutes and was then TRUNCATED MID-TOOL-CALL, corrupting that call's arguments
+  # and losing the work; raising a lane's batch size later killed a run outright with
+  # "Response truncated due to output length limit" after 19 successful writes.
+  # In practice a turn emits 30-1,200 output tokens, so this is generous headroom while
+  # bounding a runaway to ~2 minutes rather than ~15. Raise it only for a lane that
+  # genuinely emits long prose (a brief), and prefer a per-lane override to raising it here.
+  max_tokens: 8192
+
+# Fallback chain, in order, when the primary errors / is rate-limited / unreachable.
+# Free OpenRouter tiers first, then a known PAID escape (deepseek) — used only when every
+# free tier above is rate-limited. No openrouter/auto: it auto-routes to an unpredictable
+# (possibly paid) model; a single explicit paid fallback is the controllable choice.
+fallback_providers:
+- provider: openrouter
+  model: openai/gpt-oss-120b:free        # capable free workhorse (free tier)
+- provider: openrouter
+  model: nvidia/nemotron-3-nano-30b-a3b:free   # smaller/faster nemotron (free tier)
+- provider: openrouter
+  model: openrouter/free                 # Free Models Router — routes to ANY available free
+                                         #   model (the free counterpart of openrouter/auto)
+- provider: deepseek
+  model: deepseek-flash                  # V4.1 Flash PAID escape hatch — needs DEEPSEEK_API_KEY. Remove
+                                         #   this entry for a strictly-free deployment (then a
+                                         #   run fails if every free tier above is rate-limited).
+# A local model (no rate limits) is the better paid-free workhorse if you have the hardware:
+#   - {provider: custom, model: qwen3.5:27b, base_url: http://YOUR_OLLAMA_HOST:11434/v1}
+# IMPORTANT: when the primary is Qwen Coder, use `fallback_providers: []`. A local capacity
+# error must fail visibly instead of silently converting a bulk lane into paid cloud traffic.
+# `framework validate` rejects any configured fallback on a Qwen Coder deployment.
+
+# Shared local pools may publish an HTTP load-shedding contract. Configure its
+# request deadline under the provider and exact retry/fallback behavior under
+# the agent. Example for the shared Qwen pool on :11436, which queues up to 180s,
+# then permits 300s of server inactivity, uses 503 for
+# capacity, permits one retry on 500, and declares 404/504 deterministic:
+# providers:
+#   custom:
+#     request_timeout_seconds: 500
+# agent:
+#   http_status_policy:
+#     404: {max_attempts: 1, fallback: false}
+#     500: {max_attempts: 2, fallback: false}
+#     503: {max_attempts: 6, fallback: false}
+#     504: {max_attempts: 1, fallback: false}
+
+compression:
+  enabled: true
+  threshold: 0.7
+  target_ratio: 0.3
+  protect_last_n: 20
+
+terminal:
+  # Required: the agent runs commands inside the gateway container so tools can see
+  # the pack mounted at /opt/vault. cwd is the PAGE TREE (`/opt/vault/wiki`), NOT the
+  # vault root — page writes go through the MCP write path (rooted at <vault>/wiki), so
+  # a cwd at the vault root would make a stray relative `file_write` (e.g. `source/x`)
+  # land at `/opt/vault/source` and fork from the canonical tree → split-brain vault
+  # (okengine#110). Pinning cwd to the page tree keeps any relative write in the one tree.
+  backend: local
+  cwd: /opt/vault/wiki
+
+plugins:
+  # cron-plus is the scheduler the engine's whole cron fleet runs on — required
+  # for the self-maintaining vault. `deploy.sh` (scripts/install-cron-plus.sh)
+  # clones it into .hermes-data/plugins/cron-plus at the manifest-pinned commit
+  # before the gateway starts. Add other installed plugins here as needed.
+  # okengine-responses-attribution (Hermes 1.0, okengine#1164) is baked into the image and replaces
+  # carried patch 21: X-Client-Id / X-Conversation-Id / X-Oneshot on Responses requests.
+  enabled: [cron-plus, okengine-responses-attribution]
+
+mcp_servers:
+  # Read-only OKEngine MCP query surface served by the okengine-mcp container.
+  # The token MUST match the read server's: it falls back to the built-in
+  # "okengine-local" when OKENGINE_MCP_TOKEN is unset, so that is the working
+  # local default here. If you set OKENGINE_MCP_TOKEN in .env, ensure-runtime.sh
+  # rewrites this header to match at deploy time (okengine#32).
+  okengine:
+    # Service name on the per-pack bridge — the gateway and okengine-mcp share the compose
+    # default network, so this needs no host port and no port_offset (okengine#138). (A pre-#138
+    # deployment used http://localhost:8730/mcp; ensure-runtime.sh rewrites that to this.)
+    url: http://okengine-mcp:8730/mcp
+    headers:
+      Authorization: "Bearer okengine-local"
+
+  # Enforced local write path. This stdio server runs inside the gateway image
+  # and validates writes against the pack's nearest schema.yaml.
+  okengine-write:
+    command: /opt/hermes/.venv/bin/python
+    args:
+    - /opt/hermes/okengine-mcp/write_server.py
+    env:
+      OKENGINE_POLICY_CATALOG: /opt/hermes/config/policy/catalog.yaml
+
+  # Dedicated, server-bound identity for the source-quality scheduler lane.
+  # The agent cannot select this identity through a tool argument: its toolset
+  # exposes only this process, whose environment binds the capability.
+  okengine-write-source-quality:
+    command: /opt/hermes/.venv/bin/python
+    args:
+    - /opt/hermes/okengine-mcp/write_server.py
+    tools:
+      resources: false
+      prompts: false
+    env:
+      OKENGINE_WRITE_ACTOR: cron:source-quality-backfill
+      OKENGINE_POLICY_CATALOG: /opt/hermes/config/policy/catalog.yaml
+      OKENGINE_CRON_JOBS: /opt/data/cron-plus/jobs.json
+      OKENGINE_OUTPUT_CONTRACT_MODE: enforce
+
+  # okengine#983: the Agent Chat (api_server) writer. The chat agent writes ONLY through this
+  # server, bound to the `chat:api_server` capability in the policy catalog (create/update/append in
+  # entities/ and concepts/, frontmatter-only updates, every write queued for review). It must never
+  # bind the generic `okengine-write` above, which has no actor and is therefore admin.
+  okengine-write-chat:
+    command: /opt/hermes/.venv/bin/python
+    args:
+    - /opt/hermes/okengine-mcp/write_server.py
+    tools:
+      resources: false
+      prompts: false
+    env:
+      OKENGINE_WRITE_ACTOR: chat:api_server
+      OKENGINE_POLICY_CATALOG: /opt/hermes/config/policy/catalog.yaml
+      OKENGINE_WRITE_TOOLS: create_entity,update_entity,append_to_section
+
+# Cron jobs opt into MCP explicitly. This keeps maintenance drains and pure
+# script jobs from opening MCP connections unless a job requests them.
+platform_toolsets:
+  cron:
+    - hermes-cron
+    - no_mcp
+  # Agent Chat (api_server, opt-in via API_SERVER_ENABLED). SECURE-BY-DEFAULT lockdown so a
+  # deployment that turns chat on gets read + ENFORCED-write only — never web/terminal/
+  # code_execution/file/computer_use (the "do not skip this" footgun in docs/agent-chat.md is
+  # now the default, not a manual step). Add `web` here per-deployment if chat should also
+  # research the internet. Inert unless the api_server platform is enabled.
+  #
+  # okengine#257 — UI editing switch: `okengine-write-chat` is what lets the reader Chat WRITE BACK
+  # to the vault. Set `OKENGINE_EDITING=0` in `.env` to make an exposed deployment read-only —
+  # ensure-runtime then DROPS `okengine-write-chat` from this list on the next gateway recreate
+  # (chat still answers, just can't edit). OKENGINE_HARDENED=1 requires it off.
+  # okengine#983: never list the actor-less `okengine-write` here (deployment validation FAILs it).
+  #
+  # The CLI platform is deliberately NOT listed: an interactive `hermes` session is reachable only
+  # via `docker exec` into the gateway, i.e. by an operator who already holds the container, so it
+  # is an admin-equivalent operator surface and keeps Hermes' default (every MCP server).
+  api_server:
+    - okengine
+    - okengine-write-chat
+
+# Agent-wide toolset hygiene. OKEngine agents curate the vault through the enforced MCP write
+# path; they never run arbitrary code. `execute_code` is already runtime-blocked for cron jobs,
+# but it still rides in via hermes-cron's includes, so agents waste turns reaching for a tool
+# that is then refused. Disable it globally (defense-in-depth + no wasted turns).
+# `connections` (Hermes 1.0, okengine#1164): manage_connections can download connector files into
+# the workspace, a file-creation path the carried vault write guard never sees. OKEngine ingests
+# through its own source connectors, so it stays off.
+# max_turns: Hermes leaves turns uncapped by default. OKEngine caps them explicitly (operator
+# decision on okengine#1164) at 90, the ceiling carried patch 18 enforces on a cron job's own
+# max_iterations, so no lane may ask for more than an uncapped chat turn gets.
+agent:
+  disabled_toolsets: [code_execution, connections]
+  max_turns: 90
+  # Hermes 1.0 retries an exhausted transient outage up to 5 more jittered cycles (~4 min) after
+  # the retry budget and fallback chain. Carried patch 11 is OKEngine's retry contract (503 x6,
+  # 500 x2); 0 keeps v0.21's behavior for every other status until that is changed on purpose.
+  auto_recovery_cycles: 0
+
+# Operating bounds OKEngine has kept since Hermes v0.21.3 (carried patch 18 used to guard them
+# against Hermes' config migrations; Hermes 1.0 can no longer rerun those migrations, so they are
+# set here explicitly instead).
+delegation:
+  max_iterations: 50
+  max_concurrent_children: 3
+curator:
+  stale_after_days: 30
+  archive_after_days: 90
+
+# Hermes 1.0 (okengine#1164): a lazy install records a dependency selection on the data volume,
+# and on the next boot Hermes rebuilds its venv from uv.lock under /opt/data/installs. That venv
+# lacks the okengine wheel the image adds, so the write-path MCP servers would stop importing.
+# OKEngine bakes every dependency it needs; no unattended PyPI installs.
+security:
+  allow_lazy_installs: false
+
+# Hermes progressive tool disclosure (tool_search/tool_describe/tool_call bridges). OFF for
+# OKEngine: every lane already scopes its tools with enabled_toolsets, so the bridge only costs
+# turns — on one live deployment 285 of 357 raw-backfill runs spent 2 of their 4 iterations
+# locating their write tool (okengine#886). deployment-validate WARNs when this is not "off".
+tools:
+  tool_search:
+    enabled: "off"

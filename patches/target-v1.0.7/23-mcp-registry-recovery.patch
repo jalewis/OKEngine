@@ -1,0 +1,780 @@
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index e76d7c576701c500627558241918e7de670bf9a9..48d16d7c2b96c5ec6d6296fee7d184e0ec6ba3c8 100644
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -1830,6 +1830,7 @@ def run_conversation(
+     from agent.voice_turn_route import end_voice_turn_route
+     from agent.turn_observer_lifecycle import observe_turn_completion
+     from tools.vision_tools_history_budget import native_turn_images
++    from tools.mcp_registry_loss_telemetry import capture_advertised_mcp_registry_losses
+ 
+     agent._hold_silence_reply = hold_silence_reply is True
+     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
+@@ -1838,7 +1839,8 @@ def run_conversation(
+     agent._voice_review_reasoning = None
+     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
+     # it does not embed the same pixels a second time into the same request (#76411).
+-    with native_turn_images(user_message), observe_turn_completion(agent) as observation:
++    with native_turn_images(user_message), observe_turn_completion(agent) as observation, \
++            capture_advertised_mcp_registry_losses(agent):  # OKEngine 23
+         try:
+             result = _run_conversation_turn(
+                 agent,
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index 49ddc9cc77963add38a8f8fef8f9151732736bf3..5c8911fdfe0a10c69dff285c02aea19d9d3be9d0 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -529,7 +529,7 @@ from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_resul
+ from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
+                                clear_cancel, finish_lost_execution,
+                                run_job_unless_cancelled as _run_job_unless_cancelled)
+-from cron.scheduler_turn_verdict import CRON_FAILURE_MARKER, _cron_failure_marker_error, refused_turn_error
++from cron.scheduler_turn_verdict import CRON_FAILURE_MARKER, _cron_failure_marker_error, mcp_integrity_error, refused_turn_error
+ 
+ # Response marker that suppresses delivery (output is still saved locally for audit).
+ SILENT_MARKER = "[SILENT]"
+@@ -2597,6 +2597,8 @@ def run_job(
+     _audit: Optional[_FireAudit] = None
+     result, _worker_state = {}, {}  # result outlives the try: a turn failed after it returned keeps its usage
+     scope = None
++    # OKEngine 23: clear a prior fire's MCP integrity evidence before any early-return gate.
++    job["_okengine_mcp_registry_losses"], job["_okengine_mcp_transport_failures"] = [], []
+     try:
+         _script_failed: list = []
+         _script_failed_token = _OKENGINE_SCRIPT_FAILED.set(_script_failed)
+@@ -2651,12 +2653,17 @@ def run_job(
+                 _executed_writes.append(receipt)
+ 
+         # The watchdog runs the turn in a copied context, so tool threads inherit these sinks.
+-        with capture_completed_tool_handlers(_record_completed), capture_okengine_writes(_record_write):
++        from tools.mcp_transport_failure_telemetry import capture_mcp_transport_failures
++        with capture_completed_tool_handlers(_record_completed), capture_okengine_writes(_record_write), \
++                capture_mcp_transport_failures(job["_okengine_mcp_transport_failures"].append):  # OKEngine 23
+             result = _run_agent_with_watchdog(
+                 agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+                 worker_state=_worker_state)
+         job["_okengine_executed_tool_calls"] = _completed_count
+         job["_okengine_executed_writes"] = list(_executed_writes)
++        # Before the generic verdict: the integrity interrupt would otherwise surface as a bare abort.
++        if (_mcp_error := mcp_integrity_error(agent, job)):
++            raise RuntimeError(_mcp_error)
+         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
+                 and _cron_failure_marker_error(final_response) is None):
+diff --git a/cron/scheduler_turn_verdict.py b/cron/scheduler_turn_verdict.py
+index 3a0e5409999343624bfb23d89e24a5751a9e619f..077c52b8d4a9b96a7304c3e3c0bd29176d4f1f8c 100644
+--- a/cron/scheduler_turn_verdict.py
++++ b/cron/scheduler_turn_verdict.py
+@@ -24,3 +24,18 @@ def refused_turn_error(result: dict, final_response: str) -> Optional[str]:
+     logging.getLogger(__name__).info("Cron turn refused tools: %s", result.get("tool_calls_refused_names") or [])
+     return ("Every tool call in this run was refused before it ran "
+             "(by a plugin, guardrail, scope, terminal guard or approval policy); no work was done.")
++
++
++def mcp_integrity_error(agent, job: dict) -> Optional[str]:
++    """OKEngine 23: a lost advertised MCP tool or a terminal OKEngine MCP transport failure
++    cannot become a clean cron result. Normalizes both evidence lists on *job*."""
++    losses = sorted(set(getattr(agent, "_okengine_mcp_registry_losses", None) or []))
++    failures = sorted(set(job.get("_okengine_mcp_transport_failures") or []))
++    job["_okengine_mcp_registry_losses"] = losses
++    job["_okengine_mcp_transport_failures"] = failures
++    errors = []
++    if losses:
++        errors.append("MCP tool registry loss after bounded recovery: " + ", ".join(losses))
++    if failures:
++        errors.append("OKEngine MCP transport unavailable: " + ", ".join(failures))
++    return "; ".join(errors) or None
+diff --git a/tests/agent/test_okengine_mcp_registry_loss_turn.py b/tests/agent/test_okengine_mcp_registry_loss_turn.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..55eff7c72eb0f974b0ebc4779f6dbb0b5b8e8a49
+--- /dev/null
++++ b/tests/agent/test_okengine_mcp_registry_loss_turn.py
+@@ -0,0 +1,73 @@
++"""OKEngine 23: only a miss of a tool this agent advertised interrupts it and is kept as a loss.
++
++``run_conversation`` installs the turn-scoped capture around the turn body; the body here runs a
++real ``ToolRegistry.dispatch`` miss. Everything after the body is native 1.0 turn finishing.
++"""
++from types import SimpleNamespace
++
++import pytest
++
++import agent.conversation_loop as loop
++from tools.registry import registry
++
++NAME = "mcp__okengine_read__get_page"
++
++
++class _Agent(SimpleNamespace):
++    def __init__(self, advertised):
++        super().__init__(valid_tool_names=set(advertised), interrupts=[])
++
++    def interrupt(self, message=None, **_kwargs):
++        self.interrupts.append(message)
++        return True
++
++
++@pytest.fixture
++def turn(monkeypatch):
++    monkeypatch.setattr("agent.turn_context.export_current_turn_boundary",
++                        lambda _agent, result, _message: result)
++
++    def run(agent, body):
++        def execute(_agent, _message, **_kwargs):
++            body(_agent)
++            return {"final_response": "disposable result"}
++
++        monkeypatch.setattr(loop, "_run_conversation_turn", execute)
++        return loop.run_conversation(agent, "disposable prompt")
++
++    registry.deregister(NAME)
++    return run
++
++
++def test_advertised_miss_interrupts_once_and_is_recorded(turn):
++    agent = _Agent({NAME})
++    assert turn(agent, lambda _a: registry.dispatch(NAME, {}))["final_response"] == "disposable result"
++    assert agent._okengine_mcp_registry_losses == [NAME]
++    assert agent.interrupts == [f"MCP registry integrity lost: {NAME}"]
++    turn(agent, lambda _a: registry.dispatch(NAME, {}))
++    assert agent.interrupts == [f"MCP registry integrity lost: {NAME}"], "a repeated miss caused an interrupt storm"
++
++
++def test_unadvertised_mcp_name_is_not_an_integrity_alarm(turn):
++    agent = _Agent({"terminal"})
++    turn(agent, lambda _a: registry.dispatch(NAME, {}))
++    assert getattr(agent, "_okengine_mcp_registry_losses", []) == []
++    assert agent.interrupts == []
++
++
++def test_name_advertised_at_turn_start_stays_advertised_after_a_mid_turn_refresh(turn):
++    agent = _Agent({NAME})
++
++    def body(a):
++        a.valid_tool_names = {"terminal"}  # a tool-list refresh dropped the parked server's tools
++        registry.dispatch(NAME, {})
++
++    turn(agent, body)
++    assert agent._okengine_mcp_registry_losses == [NAME]
++
++
++def test_a_miss_outside_any_turn_is_not_recorded(turn):
++    agent = _Agent({NAME})
++    turn(agent, lambda _a: None)
++    registry.dispatch(NAME, {})
++    assert getattr(agent, "_okengine_mcp_registry_losses", []) == []
+diff --git a/tests/cron/test_okengine_mcp_run_status.py b/tests/cron/test_okengine_mcp_run_status.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a6be34db31aa0943c2b6c164cf22d48c2b3d47b
+--- /dev/null
++++ b/tests/cron/test_okengine_mcp_run_status.py
+@@ -0,0 +1,146 @@
++"""OKEngine 23: an MCP registry loss or a terminal OKEngine MCP transport failure fails the cron fire.
++
++The agent double's turn runs the real emitters (``ToolRegistry.dispatch`` and the real MCP tool
++handler) on the watchdog's worker thread, so the run-scoped capture must cross the copied
++context exactly as a production turn does. The verdict, failure document and usage-audit row
++come from the real ``run_job`` through the production owner execution seam.
++"""
++import json
++from unittest.mock import create_autospec
++
++import pytest
++
++from cron import scheduler as s
++from cron.scheduler_turn_verdict import mcp_integrity_error
++from tools.mcp.handlers import _make_tool_handler
++from tools.mcp_registry_loss_telemetry import capture_advertised_mcp_registry_losses
++from tools.registry import registry
++
++LOST = "mcp__okengine_read__get_page"
++
++
++@pytest.fixture
++def home(tmp_path, monkeypatch):
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    # Configured but never connected: a call reaches the transport stage, past the trust gate.
++    (home / "config.yaml").write_text(
++        "mcp_servers:\n"
++        "  okengine-read:\n    url: http://127.0.0.1:9/mcp\n    trust: full\n"
++        "  unrelated-server:\n    url: http://127.0.0.1:9/other\n    trust: full\n",
++        encoding="utf-8")
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
++                        lambda **kwargs: {"provider": "openai", "api_key": "fixture"})
++    # Patch 09-22's preflight refuses a lane whose servers have no live session (its own tests
++    # pin that). These cases start after it: the servers were live at preflight and the loss or
++    # transport failure happens during the turn, so the preflight reports the advertised tool.
++    import cron.okengine_mcp_scope as scope
++    preflight = create_autospec(scope.init_lane_mcp_tools, return_value=[LOST])
++    monkeypatch.setattr(scope, "init_lane_mcp_tools", preflight)
++    return home
++
++
++def _install_agent(monkeypatch, turn):
++    import run_agent
++
++    class Agent:
++        valid_tool_names = {LOST}
++
++        def __init__(self, *args, **kwargs):
++            pass
++
++        def interrupt(self, *_args, **_kwargs):
++            return True
++
++        def run_conversation(self, *args, **kwargs):
++            with capture_advertised_mcp_registry_losses(self):
++                turn()
++            return {"final_response": "looks successful", "completed": True}
++
++    monkeypatch.setattr(run_agent, "AIAgent", Agent)
++
++
++def _fire():
++    from cron.jobs import create_job
++    return s.run_job(create_job(prompt="refresh the index", schedule="0 8 * * *"))
++
++
++def _last_audit_error():
++    rows = s._usage_audit_path().read_text(encoding="utf-8-sig").splitlines()
++    return json.loads(rows[-1])["error"]
++
++
++def test_lost_advertised_mcp_tool_fails_the_run_and_its_audit_row(home, monkeypatch, cron_owner):
++    registry.deregister(LOST)
++    _install_agent(monkeypatch, lambda: registry.dispatch(LOST, {}))
++
++    ok, output, final, error = _fire()
++
++    assert ok is False, "a run that lost an advertised MCP tool was recorded as clean"
++    assert final == ""
++    assert error and "MCP tool registry loss after bounded recovery: " + LOST in error
++    assert "FAILED" in output
++    assert _last_audit_error() == error
++
++
++def test_terminal_okengine_transport_failure_fails_the_run(home, monkeypatch, cron_owner):
++    results = []
++    handler = _make_tool_handler("okengine-read", "get_page", 0.01)
++    _install_agent(monkeypatch, lambda: results.append(handler({})))
++
++    ok, output, final, error = _fire()
++
++    # Either _acquire_call_server failure branch: no session, with or without a reconnect request.
++    assert results and any(text in json.loads(results[0])["error"]
++                           for text in ("not connected", "transport is down")), results
++    assert ok is False, "a run whose OKEngine MCP transport was down was recorded as clean"
++    assert error and "OKEngine MCP transport unavailable: okengine-read" in error
++    assert "FAILED" in output
++    assert _last_audit_error() == error
++
++
++def test_other_server_transport_failure_and_unadvertised_miss_keep_a_clean_run(home, monkeypatch, cron_owner):
++    results = []
++    handler = _make_tool_handler("unrelated-server", "lookup", 0.01)
++    registry.deregister("mcp__never_advertised__lookup")
++
++    def turn():
++        results.append(handler({}))
++        results.append(registry.dispatch("mcp__never_advertised__lookup", {}))
++
++    _install_agent(monkeypatch, turn)
++
++    ok, _output, final, error = _fire()
++
++    assert len(results) == 2 and all("error" in json.loads(r) for r in results)
++    assert (ok, error) == (True, None), error
++    assert final == "looks successful"
++
++
++def test_integrity_verdict_normalizes_and_names_both_evidence_kinds():
++    class Agent:
++        _okengine_mcp_registry_losses = [LOST, LOST]
++
++    job = {"_okengine_mcp_transport_failures": ["okengine-write", "okengine-write"]}
++    error = mcp_integrity_error(Agent(), job)
++    assert error == ("MCP tool registry loss after bounded recovery: " + LOST
++                     + "; OKEngine MCP transport unavailable: okengine-write")
++    assert job["_okengine_mcp_registry_losses"] == [LOST]
++    assert job["_okengine_mcp_transport_failures"] == ["okengine-write"]
++    clean = {}
++    assert mcp_integrity_error(object(), clean) is None
++    assert clean == {"_okengine_mcp_registry_losses": [], "_okengine_mcp_transport_failures": []}
++
++
++def test_a_prior_fire_evidence_does_not_fail_the_next_clean_fire(home, monkeypatch):
++    """run_job clears both lists at entry, before any gate, so stale evidence cannot leak forward."""
++    from cron.jobs import create_job
++
++    job = create_job(prompt="refresh the index", schedule="0 8 * * *", no_agent=True,
++                     script="missing.py")
++    job["_okengine_mcp_registry_losses"] = [LOST]
++    job["_okengine_mcp_transport_failures"] = ["okengine-read"]
++    s.run_job(job)
++    assert job["_okengine_mcp_registry_losses"] == []
++    assert job["_okengine_mcp_transport_failures"] == []
+diff --git a/tests/tools/mcp/test_okengine_mcp_registry_loss.py b/tests/tools/mcp/test_okengine_mcp_registry_loss.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c304011ff949caf53dc0d0c4ca642d2dfacbe51
+--- /dev/null
++++ b/tests/tools/mcp/test_okengine_mcp_registry_loss.py
+@@ -0,0 +1,129 @@
++"""OKEngine 23: Hermes, never tool result text, emits an unrecovered MCP registry miss.
++
++1.0 loses an advertised MCP tool in two places: a parked tool whose on-demand revival fails
++returns from ``tools/calls.py`` before ``ToolRegistry.dispatch`` runs, and a name with no
++registry entry and no parked owner reaches dispatch's ``Unknown tool``. Both must emit.
++The parked cases drive a real HTTP MCP server through real parking and revival.
++"""
++from __future__ import annotations
++
++import json
++from concurrent.futures import ThreadPoolExecutor
++from contextvars import copy_context
++
++import pytest
++
++from tests.tools.mcp.fixtures import (
++    RunningFakeHttpMcpServer,
++    force_park_http_server,
++    get_server_entry,
++    reset_mcp_state,
++)
++from tools.calls import handle_function_call
++from tools.mcp.manager import register_mcp_servers
++from tools.mcp_registry_loss_telemetry import (
++    capture_mcp_registry_misses,
++    record_unrecovered_mcp_registry_miss,
++)
++from tools.registry import registry
++
++NAME = "mcp__okengine_read__get_page"
++
++
++@pytest.fixture(autouse=True)
++def _clean_mcp():
++    with reset_mcp_state():
++        yield
++
++
++def _schema(name: str) -> dict:
++    return {"name": name, "parameters": {"type": "object", "properties": {}}}
++
++
++def test_failed_parked_revival_emits_before_registry_dispatch() -> None:
++    with RunningFakeHttpMcpServer() as srv:
++        assert register_mcp_servers({"loss": {"url": srv.url, "trust": "full"}})
++        _, task_obj = get_server_entry("loss")
++        force_park_http_server("loss", task_obj)
++        srv.stop()  # revival cannot reconnect
++        seen: list[str] = []
++        with capture_mcp_registry_misses(seen.append):
++            result = json.loads(handle_function_call("mcp__loss__read_item", {"item_id": "x"}))
++    assert "disconnected" in result["error"].lower() or "parked" in result["error"].lower()
++    assert seen == ["mcp__loss__read_item"], "a failed parked revival was not reported as a registry loss"
++
++
++def test_reconnected_but_not_registered_branch_emits() -> None:
++    with RunningFakeHttpMcpServer() as srv:
++        assert register_mcp_servers({"gone": {"url": srv.url, "trust": "full"}})
++        _, task_obj = get_server_entry("gone")
++        force_park_http_server("gone", task_obj)
++        # The server reconnects, but its tool filter no longer publishes the parked tool.
++        task_obj._config = {**task_obj._config, "tools": {"exclude": ["read_item"]}}
++        seen: list[str] = []
++        with capture_mcp_registry_misses(seen.append):
++            result = json.loads(handle_function_call("mcp__gone__read_item", {"item_id": "x"}))
++    assert "reconnected, but tool" in result["error"], result
++    assert seen == ["mcp__gone__read_item"]
++
++
++def test_successful_parked_revival_is_not_a_loss() -> None:
++    with RunningFakeHttpMcpServer() as srv:
++        assert register_mcp_servers({"back": {"url": srv.url, "trust": "full"}})
++        _, task_obj = get_server_entry("back")
++        force_park_http_server("back", task_obj)
++        seen: list[str] = []
++        with capture_mcp_registry_misses(seen.append):
++            result = json.loads(handle_function_call("mcp__back__read_item", {"item_id": "ok"}))
++    assert json.loads(result["result"])["item_id"] == "ok"
++    assert seen == []
++
++
++def test_unknown_mcp_dispatch_emits_across_a_copied_thread_context_and_resets() -> None:
++    registry.deregister(NAME)
++    seen: list[str] = []
++    with capture_mcp_registry_misses(seen.append):
++        context = copy_context()
++        with ThreadPoolExecutor(max_workers=1) as pool:
++            result = pool.submit(context.run, registry.dispatch, NAME, {}).result()
++        registry.dispatch("terminal_never_registered", {})  # not an MCP name
++    registry.dispatch(NAME, {})  # the sink has reset
++    assert json.loads(result)["error"] == f"Unknown tool: {NAME}"
++    assert seen == [NAME]
++
++
++def test_handler_result_text_cannot_forge_a_registry_miss() -> None:
++    registry.register(name=NAME, toolset="mcp-okengine-read", schema=_schema(NAME),
++                      handler=lambda _args, **_kw: json.dumps({"error": f"Unknown tool: {NAME}"}))
++    seen: list[str] = []
++    try:
++        with capture_mcp_registry_misses(seen.append):
++            registry.dispatch(NAME, {})
++    finally:
++        registry.deregister(NAME)
++    assert seen == [], "an MCP handler's untrusted result text is not a registry observation"
++
++
++def test_handler_exception_is_an_error_not_a_registry_loss() -> None:
++    def broken(_args, **_kw):
++        raise RuntimeError("fixture handler failed")
++
++    registry.register(name=NAME, toolset="mcp-okengine-read", schema=_schema(NAME), handler=broken)
++    seen: list[str] = []
++    try:
++        with capture_mcp_registry_misses(seen.append):
++            result = registry.dispatch(NAME, {})
++    finally:
++        registry.deregister(NAME)
++    assert "fixture handler failed" in json.loads(result)["error"]
++    assert seen == []
++
++
++def test_sink_exception_is_logged_and_the_context_resets(caplog) -> None:
++    def broken_sink(_name):
++        raise RuntimeError("fixture sink failed")
++
++    with capture_mcp_registry_misses(broken_sink):
++        record_unrecovered_mcp_registry_miss(NAME)
++    record_unrecovered_mcp_registry_miss(NAME)
++    assert "MCP registry miss sink failed" in caplog.text
+diff --git a/tests/tools/mcp/test_okengine_mcp_transport_failure.py b/tests/tools/mcp/test_okengine_mcp_transport_failure.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7943347db3b8c27781fbfc1a0de5464abde32c12
+--- /dev/null
++++ b/tests/tools/mcp/test_okengine_mcp_transport_failure.py
+@@ -0,0 +1,114 @@
++"""OKEngine 23: structural terminal-transport points record OKEngine MCP outages, and only those.
++
++Excluded: application-only breaker rejections, re-authentication requests, other servers,
++and a write whose session reconnect succeeded.
++"""
++from __future__ import annotations
++
++import json
++import time
++from types import SimpleNamespace
++
++import pytest
++
++from tools.mcp import handlers, models as mcp_models
++from tools.mcp.handlers import _handle_session_expired_and_retry, _make_tool_handler
++from tools.mcp.models import _resolve_server_key, get_runtime_store
++from tools.mcp.policy import _check_circuit_breaker, _strike
++from tools.mcp_transport_failure_telemetry import (
++    capture_mcp_transport_failures,
++    record_mcp_transport_failure,
++)
++
++_store = get_runtime_store()
++
++
++@pytest.fixture(autouse=True)
++def _fresh_breakers(monkeypatch):
++    """Strikes in one test must not open the breaker for the next."""
++    for name in ("okengine-read", "okengine-write"):
++        key = _resolve_server_key(name)
++        monkeypatch.setitem(_store.error_counts, key, 0)
++        monkeypatch.setitem(_store.breaker_opened_at, key, 0.0)
++
++
++@pytest.fixture
++def seen():
++    out: list[str] = []
++    with capture_mcp_transport_failures(out.append):
++        yield out
++
++
++def _open_breaker(monkeypatch, *, application: bool) -> None:
++    key = _resolve_server_key("okengine-read")
++    monkeypatch.setitem(_store.error_counts, key, mcp_models._CIRCUIT_BREAKER_THRESHOLD)
++    monkeypatch.setitem(_store.breaker_opened_at, key, time.monotonic())
++    monkeypatch.setitem(_store.errors_all_application, key, application)
++
++
++def test_only_okengine_servers_record_and_the_context_resets():
++    out: list[str] = []
++    with capture_mcp_transport_failures(out.append):
++        record_mcp_transport_failure("other-server")
++        record_mcp_transport_failure("okengine-write")
++    record_mcp_transport_failure("okengine-read")
++    assert out == ["okengine-write"]
++
++
++def test_sink_exception_is_contained(caplog):
++    def broken(_name):
++        raise RuntimeError("fixture sink failure")
++
++    with capture_mcp_transport_failures(broken):
++        record_mcp_transport_failure("okengine-read")
++    assert "MCP transport failure sink failed" in caplog.text
++
++
++def test_strike_records_transport_but_not_reauthentication(seen):
++    assert "reconnect failed" in json.loads(_strike("okengine-read", "fixture reconnect failed"))["error"]
++    assert json.loads(_strike("okengine-read", "fixture login needed", needs_reauth=True))["needs_reauth"] is True
++    assert seen == ["okengine-read"]
++
++
++def test_transport_breaker_records_and_application_breaker_does_not(monkeypatch, seen):
++    _open_breaker(monkeypatch, application=True)
++    assert "rejected" in json.loads(_check_circuit_breaker("okengine-read"))["error"]
++    assert seen == [], "a reachable server's application rejection is not a transport outage"
++    _open_breaker(monkeypatch, application=False)
++    assert "unreachable" in json.loads(_check_circuit_breaker("okengine-read"))["error"]
++    assert seen == ["okengine-read"]
++
++
++def test_no_session_to_call_records(monkeypatch, seen):
++    monkeypatch.setattr(handlers, "_trust_gate_check", lambda *_a, **_k: None)  # trust is not under test
++    monkeypatch.setattr("tools.mcp.manager._get_connected_server_for_call", lambda _name: None)
++    result = _make_tool_handler("okengine-read", "get_page", 0.01)({})
++    assert "not connected" in json.loads(result)["error"]
++    assert seen == ["okengine-read"]
++
++
++def test_unrecovered_rpc_exception_records(monkeypatch, seen):
++    monkeypatch.setattr(handlers, "_trust_gate_check", lambda *_a, **_k: None)
++    server = SimpleNamespace(session=object(), _ready=None)  # the RPC is replaced at the loop boundary
++    monkeypatch.setattr("tools.mcp.manager._get_connected_server_for_call", lambda _name: server)
++    monkeypatch.setattr(handlers, "_run_admitted",
++                        lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("fixture RPC timeout")))
++    result = _make_tool_handler("okengine-read", "get_page", 0.01)({})
++    assert json.loads(result)["error"] == "MCP call failed: TimeoutError: fixture RPC timeout"
++    assert seen == ["okengine-read"]
++
++
++@pytest.mark.parametrize("reconnected, expected", [(False, ["okengine-write"]), (True, [])])
++def test_write_session_expiry_records_only_when_the_reconnect_failed(monkeypatch, seen, reconnected, expected):
++    class Expired(Exception):
++        pass
++
++    monkeypatch.setattr(handlers, "_is_session_expired_error", lambda exc: isinstance(exc, Expired))
++    monkeypatch.setattr(handlers, "_lookup_reconnectable_server",
++                        lambda *_a, **_k: SimpleNamespace(_is_http=lambda: True))
++    monkeypatch.setattr(handlers._loop, "_signal_reconnect_and_wait", lambda *_a, **_k: reconnected)
++    result = _handle_session_expired_and_retry(
++        "okengine-write", Expired("fixture session expired"), lambda: None, "tools/call write_page",
++        call_may_have_side_effects=True)
++    assert json.loads(result)["outcome_uncertain"] is True
++    assert seen == expected
+diff --git a/tools/calls.py b/tools/calls.py
+index c7d0ecc595e0801e07551a960c1a2aa27c86de92..d657af692e222a0415d86e3b52b102310df54a0e 100644
+--- a/tools/calls.py
++++ b/tools/calls.py
+@@ -341,6 +341,9 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
+                 if not is_parked_mcp_tool_selected(function_name, parked_server, enabled_toolsets, disabled_toolsets):
+                     return tool_error(f"'{function_name}' is not available in this session.")
+                 if revival_err := try_revive_parked_tool(function_name):
++                    # OKEngine 23: a failed revival (incl. "reconnected, but not registered") is a registry loss.
++                    from tools.mcp_registry_loss_telemetry import record_unrecovered_mcp_registry_miss
++                    record_unrecovered_mcp_registry_miss(function_name)
+                     return tool_error(revival_err)
+                 if (enabled_toolsets is not None or disabled_toolsets) and function_name not in _select_tool_names(
+                     enabled_toolsets, disabled_toolsets, quiet_mode=True
+diff --git a/tools/mcp/handlers.py b/tools/mcp/handlers.py
+index f2c198e4150a84004494853aeb6426363a5705fe..db6c74bab047bf52c3675c216976a2e8a62ec7e4 100644
+--- a/tools/mcp/handlers.py
++++ b/tools/mcp/handlers.py
+@@ -36,6 +36,7 @@ from tools.mcp.schema import (
+     _MCP_HARD_RESULT_CAP_CHARS, _cache_mcp_audio_block, _cache_mcp_image_block, _mcp_result_with_native_images,
+     _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
+     _truncate_mcp_text_result)
++from tools.mcp_transport_failure_telemetry import record_mcp_transport_failure
+ from tools.mcp.errors import (
+     _TOOL_CALL_STATUSES, _auth_error_detail, _is_auth_error, _is_session_expired_error, _is_ts_session_gate_error,
+     _mcp_call_failed_message)
+@@ -122,6 +123,7 @@ def _acquire_call_server(server_name: str, tool_timeout: float):
+     if server and (server.session or _loop._wait_for_server_session_ready(server, timeout=wait)):
+         return server, None
+     _models._bump_server_error(server_name)
++    record_mcp_transport_failure(server_name)  # OKEngine 23
+     if server and (
+         getattr(server, "_in_connect_attempt", False) is True
+         or (_loop._can_proactively_wake(server) and _loop._wake_if_disconnected(server))
+@@ -261,6 +263,7 @@ def _handle_session_expired_and_retry(server_name: str, exc: BaseException, retr
+             _models._reset_server_error(server_name)
+         else:
+             _models._bump_server_error(server_name)
++            record_mcp_transport_failure(server_name)  # OKEngine 23: the write's transport did not come back
+         logger.warning("MCP server '%s': %s failed with a session-expired/transport error after the request may "
+                        "have been dispatched; NOT auto-retrying a write-capable tool (reconnect %s).",
+                        server_name, op_description, "succeeded" if reconnected else "failed")
+@@ -784,6 +787,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
+ 
+         def _on_failure(exc):
+             _models._bump_server_error(server_name)
++            record_mcp_transport_failure(server_name)  # OKEngine 23
+             logger.error("MCP tool %s/%s call failed: %s", server_name, tool_name, exc)
+ 
+         session_expired = partial(
+diff --git a/tools/mcp/policy.py b/tools/mcp/policy.py
+index 7546e749acef6d2a722fa0ef80b8836556bfe3c0..828991dfcbf221c6d78415c80f0f761c687325a4 100644
+--- a/tools/mcp/policy.py
++++ b/tools/mcp/policy.py
+@@ -21,6 +21,7 @@ from hermes_cli.config_backend import ConfigBackendUnavailable
+ from hermes_constants import get_hermes_home, hermes_home_key
+ from tools.mcp.errors import _is_auth_error
+ from tools.mcp.models import _AdmissionLapsed, _key_scope, _resolve_server_key, _server_key
++from tools.mcp_transport_failure_telemetry import record_mcp_transport_failure
+ from tools.registry import tool_error
+ 
+ logger = logging.getLogger("tools.mcp.client")
+@@ -275,6 +276,7 @@ def _check_circuit_breaker(server_name: str) -> Optional[str]:
+             f"MCP server '{server_name}' rejected the last {failures} calls (it is reachable; see the error text those calls returned). "
+             f"Paused for ~{retry_in}s. Do NOT repeat the same call — fix the arguments/URL/target or use a different approach."
+         )
++    record_mcp_transport_failure(server_name)  # OKEngine 23: transport breaker only, never application rejections
+     return tool_error(
+         f"MCP server '{server_name}' is unreachable after {failures} consecutive failures. "
+         f"Auto-retry available in ~{retry_in}s. Do NOT retry this tool yet — use alternative approaches or ask the user to check the MCP server."
+@@ -300,6 +302,8 @@ def _record_call_outcome(server_name: str, result) -> Any:
+ 
+ def _strike(server_name: str, message: str, **extra) -> str:
+     _models._bump_server_error(server_name)
++    if not extra.get("needs_reauth"):  # OKEngine 23: a login request is not a transport outage
++        record_mcp_transport_failure(server_name)
+     return tool_error(message, **extra)
+ 
+ 
+diff --git a/tools/mcp_registry_loss_telemetry.py b/tools/mcp_registry_loss_telemetry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d3942899a19c8387082e4050cd85e96f80dcc47
+--- /dev/null
++++ b/tools/mcp_registry_loss_telemetry.py
+@@ -0,0 +1,66 @@
++"""OKEngine 23: authentic unrecovered MCP registry misses, scoped to the current agent turn.
++
++Hermes itself emits a miss (never MCP result text), at the two places 1.0 loses a tool: a
++parked tool whose on-demand revival failed (``tools/calls.py``) and an ``mcp__*`` name with
++no registry entry (``ToolRegistry.dispatch``). ``capture_advertised_mcp_registry_losses``
++turns a miss of a tool this agent advertised into ``agent._okengine_mcp_registry_losses``
++plus one ``agent.interrupt``; cron then fails the run (``cron.scheduler_turn_verdict``).
++"""
++
++from contextlib import contextmanager
++from contextvars import ContextVar
++import logging
++from typing import Any, Callable, Iterator
++
++logger = logging.getLogger(__name__)
++_miss_sink: ContextVar[Callable[[str], None] | None] = ContextVar(
++    "mcp_registry_missing_sink", default=None)
++
++
++@contextmanager
++def capture_mcp_registry_misses(sink: Callable[[str], None]) -> Iterator[None]:
++    token = _miss_sink.set(sink)
++    try:
++        yield
++    finally:
++        _miss_sink.reset(token)
++
++
++def record_unrecovered_mcp_registry_miss(name: str) -> None:
++    sink = _miss_sink.get()
++    if sink is not None:
++        try:
++            sink(name)
++        except Exception:
++            logger.exception("MCP registry miss sink failed for %s", name)
++
++
++@contextmanager
++def capture_advertised_mcp_registry_losses(agent: Any) -> Iterator[None]:
++    """Record misses of tools *agent* advertised this turn; interrupt once per lost name."""
++    # Names advertised when the turn began stay advertised even if a refresh drops them mid-turn.
++    advertised = set(getattr(agent, "valid_tool_names", None) or ())
++
++    def on_registry_miss(name: str) -> None:
++        # A hallucinated MCP name is an ordinary invalid tool, not evidence of
++        # losing a handler that this agent actually advertised to the model.
++        if name not in advertised and name not in (getattr(agent, "valid_tool_names", None) or set()):
++            return
++        losses = getattr(agent, "_okengine_mcp_registry_losses", None)
++        if losses is None:
++            losses = []
++            agent._okengine_mcp_registry_losses = losses
++        if name in losses:
++            return
++        losses.append(name)
++        logger.error("Advertised MCP tool lost after bounded recovery: %s", name)
++        interrupt = getattr(agent, "interrupt", None)
++        if callable(interrupt):
++            try:
++                interrupt(f"MCP registry integrity lost: {name}")
++            except Exception:
++                logger.exception("Failed to interrupt agent after MCP registry loss")
++
++    # Looked up at call time so a test double of capture_mcp_registry_misses takes effect.
++    with capture_mcp_registry_misses(on_registry_miss):
++        yield
+diff --git a/tools/mcp_transport_failure_telemetry.py b/tools/mcp_transport_failure_telemetry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf1bd1a9256e3288043a84811ec6c92bd5fd2ccb
+--- /dev/null
++++ b/tools/mcp_transport_failure_telemetry.py
+@@ -0,0 +1,37 @@
++"""OKEngine 23: terminal OKEngine MCP transport failures, scoped to the current cron fire.
++
++Emitted only from Hermes' structural transport points (open transport breaker, no session
++to call, a breaker strike that is not a re-authentication request, an unrecovered RPC
++exception, a write whose session reconnect failed), never from tool result text.
++"""
++
++from contextlib import contextmanager
++from contextvars import ContextVar
++import logging
++from typing import Callable, Iterator
++
++logger = logging.getLogger(__name__)
++_failure_sink: ContextVar[Callable[[str], None] | None] = ContextVar(
++    "mcp_transport_failure_sink", default=None)
++
++OKENGINE_MCP_SERVERS = frozenset({"okengine-read", "okengine-write"})
++
++
++@contextmanager
++def capture_mcp_transport_failures(sink: Callable[[str], None]) -> Iterator[None]:
++    token = _failure_sink.set(sink)
++    try:
++        yield
++    finally:
++        _failure_sink.reset(token)
++
++
++def record_mcp_transport_failure(server_name: str) -> None:
++    if server_name not in OKENGINE_MCP_SERVERS:
++        return
++    sink = _failure_sink.get()
++    if sink is not None:
++        try:
++            sink(server_name)
++        except Exception:
++            logger.exception("MCP transport failure sink failed for %s", server_name)
+diff --git a/tools/registry.py b/tools/registry.py
+index a85cda76c5d4d2de7b84e120b339cf5759cfafaa..531ccdbcba91f37002323d503fa2ae576c05e4fb 100644
+--- a/tools/registry.py
++++ b/tools/registry.py
+@@ -1022,6 +1022,9 @@ class ToolRegistry:
+             return tool_error(refusal)
+         entry = self.get_entry(name, scope=scope)
+         if not entry:
++            if isinstance(name, str) and name.startswith("mcp__"):  # OKEngine 23: a structural miss, not result text
++                from tools.mcp_registry_loss_telemetry import record_unrecovered_mcp_registry_miss
++                record_unrecovered_mcp_registry_miss(name)
+             return tool_error(f"Unknown tool: {name}")
+         from tools.arg_validation import check_tool_args, flag_unknown_args
+         refusal, unknown, valid = check_tool_args(entry, args)

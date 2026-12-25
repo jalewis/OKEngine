@@ -1,0 +1,7 @@
+name: okengine-responses-attribution
+version: 1.0.0
+description: "OKEngine X-Client-Id / X-Conversation-Id / X-Oneshot attribution headers on Responses requests via llm_request middleware (attribution only; fail-open by Hermes design). Requires plugins.enabled."
+author: OKEngine
+kind: standalone
+provides_middleware:
+  - llm_request

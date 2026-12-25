@@ -1,0 +1,1697 @@
+[
+  {
+    "id": "060207738a98",
+    "name": "broken-wikilinks-drain",
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "entities",
+        "concepts",
+        "sources",
+        "predictions"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "create",
+        "update",
+        "patch",
+        "append",
+        "converge"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "per-selected-item"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "15 */2 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "select_broken_wikilinks_drain.py",
+    "max_iterations": 10,
+    "timeout": 900,
+    "selection_manifest": "/opt/data/cron-plus/selections/broken-wikilinks-drain.json",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "okengine-write",
+      "okengine"
+    ],
+    "prompt_file": "prompts/cron/broken-wikilinks-drain.md"
+  },
+  {
+    "id": "0d8c0953ff3c",
+    "name": "build-hot-set",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "30 3 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Generate the derived hot-set working index (recent sources + open predictions + recent entities); pure script, wakeAgent=false.",
+    "script": "/opt/data/scripts/build_hot_set.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "007c0b16b658",
+    "name": "backlinks-refresh",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "20 3 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Precompute the backlink graph into wiki/.backlinks.json with the bounded in-process scanner so all serving paths use a static artifact; pure script, wakeAgent=false.",
+    "script": "/opt/data/scripts/backlinks_refresh.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "a1d9c3e07f52",
+    "name": "id-index-refresh",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "40 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Rebuild the id->path index artifact (/opt/data/state/id-index.json) so the MCP write path LOADS it instead of full-scanning the 64k-page vault on the first write after a restart (create_entity 300s timeout). Pure script, wakeAgent=false.",
+    "script": "/opt/data/scripts/id_index.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "b95727d6a983",
+    "name": "build-index-tree",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "0 3,9,15,21 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Generate the OKF hierarchical INDEX.md tree + BUNDLE/HEALTH/AGENTS; pure script, wakeAgent=false. Intraday cadence (every 6h): nightly-only meant same-day ingest didn't appear in namespace INDEX listings until the next morning; 09:00 lands after the morning content lanes (lacuna 06:00, brief 07:30). ~5s pure script even on an 11k-page vault. Hours sit outside the 01-02 DST transition window.",
+    "script": "/opt/data/scripts/build_index_tree.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "1e64bed86dff",
+    "name": "concept-backfill",
+    "max_iterations": 6,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "concepts"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "create",
+        "update",
+        "converge"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": true,
+        "min_non_whitespace": 40
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "per-selected-item",
+      "item_writes": "own-page"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "script": "select_concept_candidates.py",
+    "receipt_mode": "enforce",
+    "receipt_hash_mode": "readback",
+    "selection_manifest": "/opt/data/cron-plus/selections/concept-backfill.json",
+    "schedule": {
+      "kind": "cron",
+      "expr": "0 1-23/2 * * *"
+    },
+    "enabled": true,
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read_exact",
+      "okengine",
+      "okengine-write"
+    ],
+    "workdir": "/opt/vault"
+  },
+  {
+    "id": "24a01d27cd23",
+    "name": "corpus-indexer",
+    "no_agent": true,
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "45 23 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "corpus_indexer.py",
+    "deliver": "local",
+    "prompt": "[SILENT]",
+    "enabled_toolsets": [
+      "file_read",
+      "okengine-write",
+      "okengine"
+    ]
+  },
+  {
+    "id": "c58db02558dd",
+    "name": "curated-fields-guard",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "20 */2 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "apply_curated_entity_fields.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "d6b20b35492c",
+    "name": "detect-field-loss",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "40 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "(unused — detect_field_loss.py returns wakeAgent=false. Deterministic git-diff backstop: flags the pack's curated/protected frontmatter fields (schema.yaml protected_fields) + entity source-drops lost between vault git revisions in the last day. Detection only — writes a review report; restore via the curated-entity-fields overlay. Complements the write-guard (prevention) and feeds kb-health.)",
+    "script": "detect_field_loss.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "9f869c8f7181",
+    "name": "entity-backfill",
+    "max_iterations": 4,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "entities"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "create",
+        "update",
+        "converge"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": true,
+        "min_non_whitespace": 40
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "per-selected-item"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "script": "select_entity_candidates.py",
+    "schedule": {
+      "kind": "cron",
+      "expr": "*/15 * * * *"
+    },
+    "enabled": true,
+    "receipt_mode": "enforce",
+    "receipt_hash_mode": "readback",
+    "selection_manifest": "/opt/data/cron-plus/selections/entity-backfill.json",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "okengine",
+      "okengine-write"
+    ],
+    "workdir": "/opt/vault"
+  },
+  {
+    "id": "617537903842",
+    "name": "index-rebuild-daily",
+    "no_agent": true,
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "30 21 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "rebuild_index.py",
+    "deliver": "local",
+    "prompt": "(unused — rebuild_index.py wake-gate always returns wakeAgent=false. The script writes wiki/index.md as a side effect during the wake-gate run; no agent invocation needed.)",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ]
+  },
+  {
+    "id": "7e5d6d05181f",
+    "name": "kb-health-refresh",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "50 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "(unused — kb_health.py wake-gate returns wakeAgent=false. Script aggregates lint_watcher + prediction-intake-audit snapshots and direct prediction metrics into wiki/dashboards/kb-health.md with red/green thresholds and a drain-vs-accumulation trend; appends wiki/operational/kb-health-snapshots.md.)",
+    "script": "kb_health.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "a98a7cc24eac",
+    "name": "lint-watcher",
+    "no_agent": true,
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "0 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "lint_watcher.py",
+    "deliver": "local",
+    "prompt": "(unused — lint_watcher.py wake-gate always returns wakeAgent=false. The script writes its reports as side effects during the wake-gate run; no agent invocation needed.)\n\n**Output contract**: your final response IS the message delivered to the user. Output the deliverable content directly. Do not narrate your process (\"now I have...\", \"let me compose...\", \"the digest is the primary deliverable\"), do not announce what you are about to produce, and do not include lead-ins or post-script summaries. The structure described above is the entire response — nothing before or after.\n",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ]
+  },
+  {
+    "id": "1c3a0b216250",
+    "name": "normalize-entity-schema",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "40 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "normalize_entity_schema.py",
+    "prompt": "[SILENT]",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "85732a174661",
+    "name": "normalize-bare-name-links",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "5 */2 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "normalize_bare_name_links.py",
+    "prompt": "[SILENT]",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "f14c4ea69ade",
+    "name": "orphans-drain",
+    "max_iterations": 12,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "*"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "update",
+        "patch",
+        "append",
+        "converge"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "run"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "30 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "select_orphans_drain.py",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ],
+    "prompt_file": "prompts/cron/orphans-drain.md"
+  },
+  {
+    "id": "f551c6c2d185",
+    "name": "page-quality-audit",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "25 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "(unused — page_quality_audit.py returns wakeAgent=false. Deterministic per-page content-quality scorer over wiki/entities + wiki/concepts: tiers each page (stub/thin/ok/strong/encyclopedic) by body words / ## sections / sources count, type-aware, excluding deliberate redirects/aliases. Writes wiki/dashboards/page-quality.md with the tier distribution + an enrich queue ranked by inbound links, a machine-readable page-quality-queue.json, and a daily snapshot read by kb-health.)",
+    "script": "page_quality_audit.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "dd2ef37f8067",
+    "name": "page-quality-enrich",
+    "max_iterations": 6,
+    "selection_manifest": "/opt/data/cron-plus/selections/page-quality-enrich.json",
+    "receipt_mode": "enforce",
+    "receipt_hash_mode": "readback",
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "*"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "update",
+        "patch",
+        "append",
+        "converge"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": true,
+        "min_non_whitespace": 40
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "per-selected-item"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "30 8 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "select_page_quality_enrich.py",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read_exact",
+      "okengine",
+      "okengine-write"
+    ]
+  },
+  {
+    "id": "4c84690af0d1",
+    "name": "project-stats-refresh",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "15 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "(unused — generate_project_stats.py wake-gate returns wakeAgent=false. Script writes wiki/dashboards/project-stats.md as a side effect; no agent invocation.)",
+    "script": "generate_project_stats.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "8c60e3feb6c7",
+    "name": "publisher-canonical-drain",
+    "max_iterations": 12,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "sources"
+      ],
+      "allowed_types": [
+        "source"
+      ],
+      "operations": [
+        "update",
+        "patch",
+        "converge"
+      ],
+      "required_fields": [
+        "type",
+        "publisher"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "run"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "0 21 * * 0"
+    },
+    "workdir": "/opt/vault",
+    "script": "select_publisher_canonical_drain.py",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ],
+    "prompt_file": "prompts/cron/publisher-canonical-drain.md"
+  },
+  {
+    "id": "da91e3a7b8ca",
+    "name": "raw-backfill",
+    "max_iterations": 6,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "sources"
+      ],
+      "allowed_types": [
+        "source"
+      ],
+      "operations": [
+        "create",
+        "update",
+        "converge"
+      ],
+      "required_fields": [
+        "type",
+        "raw",
+        "publisher",
+        "published"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": true,
+        "min_non_whitespace": 80
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "reject",
+      "placeholder_links": "reject",
+      "completion": "per-selected-item"
+    },
+    "receipt_mode": "enforce",
+    "receipt_hash_mode": "readback",
+    "selection_manifest": "/opt/data/cron-plus/selections/raw-backfill.json",
+    "adversarial_fixtures": [
+      "tests/cron/test_select_raw_batch.py",
+      "tests/test_write_server.py"
+    ],
+    "audit_markers": [
+      "raw"
+    ],
+    "script": "select_raw_batch.py",
+    "schedule": {
+      "kind": "cron",
+      "expr": "*/15 * * * *"
+    },
+    "enabled": true,
+    "deliver": "local",
+    "enabled_toolsets": [
+      "okengine",
+      "okengine-write"
+    ],
+    "workdir": "/opt/vault"
+  },
+  {
+    "id": "5f87bd320c1d",
+    "name": "raw-compile",
+    "no_agent": true,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "sources"
+      ],
+      "allowed_types": [
+        "source"
+      ],
+      "operations": [
+        "create",
+        "update",
+        "converge"
+      ],
+      "required_fields": [
+        "type",
+        "raw",
+        "publisher",
+        "published"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": true,
+        "min_non_whitespace": 80
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "reject",
+      "placeholder_links": "reject",
+      "completion": "run"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_raw_compile.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "7,27,47 * * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "raw_compile.py",
+    "deliver": "local"
+  },
+  {
+    "id": "5ddecc51b560",
+    "name": "entity-link",
+    "no_agent": true,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "entities"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "update"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "review",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "run",
+      "identity_edit": {
+        "fields": [
+          "citations"
+        ]
+      }
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_entity_link.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "15 5 * * *"
+    },
+    "workdir": "/opt/vault",
+    "expect": {"maintains": {"artifact": "wiki/operational/entity-link-snapshots.md", "max_age": "3x"}},
+    "script": "entity_link.py",
+    "deliver": "local"
+  },
+  {
+    "id": "4bea2f322232",
+    "name": "refresh-kb-dashboards",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "0 23 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": null,
+    "script": "refresh_kb_dashboards.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "cc8766f8c091",
+    "name": "repair-broken-frontmatter",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "35 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "repair_broken_frontmatter.py",
+    "prompt": "[SILENT]",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "name": "repair-carried-provenance",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "50 5 * * *"
+    },
+    "script": "repair_carried_provenance.py",
+    "no_agent": true,
+    "_note": "REPORT-ONLY by design (no --apply): ingest provenance is carried, never re-derived, so any divergence between a page and its raw file means the compile invented a value. Left unwatched that took three weeks to notice once a model change turned an invented source_kind into a constant. Run with --apply to repair."
+  },
+  {
+    "id": "8dd9d240d01a",
+    "name": "repair-yaml-apply",
+    "no_agent": true,
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "30 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "apply_yaml_repair.py",
+    "deliver": "local"
+  },
+  {
+    "id": "ee51d0c50f71",
+    "name": "repair-yaml-propose",
+    "max_iterations": 12,
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "20 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "select_broken_yaml.py",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo"
+    ],
+    "prompt_file": "prompts/cron/repair-yaml-propose.md"
+  },
+  {
+    "id": "bb011727031e",
+    "name": "reshard-oversized",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "45 0 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Maintainer drain: sub-shard any source month / concept letter bucket that grows past 500 into day/2nd-char subdirs; pure script, wakeAgent=false.",
+    "script": "/opt/data/scripts/reshard_oversized.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "ec50dfea4b05",
+    "name": "reshelve",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "35 */2 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Generic re-shelving drain: re-file flat pages into the OKF hierarchy for every partitioned namespace across all domains (driven by each domain-pack schema.yaml). Pure script, wakeAgent=false.",
+    "script": "/opt/data/scripts/reshelve.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "5bfca122c0e2",
+    "name": "sanitize-frontmatter-updated",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "50 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "sanitize_frontmatter_updated.py",
+    "prompt": "[SILENT]",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "63cc123e38ec",
+    "name": "schema-classify-drain",
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "*"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "update",
+        "patch",
+        "converge",
+        "flag"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "per-selected-item",
+      "identity_edit": {
+        "fields": [
+          "type"
+        ],
+        "retype_from": [
+          "entity",
+          "@classify_catchall"
+        ]
+      }
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "55 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "select_schema_classify.py",
+    "max_iterations": 4,
+    "selection_manifest": "/opt/data/cron-plus/selections/schema-classify-drain.json",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ]
+  },
+  {
+    "id": "edaf2637a224",
+    "name": "schema-drift-lint",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "5 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only schema conformance monitor; script writes the dashboard and emits wakeAgent=false.",
+    "script": "/opt/data/scripts/schema_drift_lint.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "b3c00ea1413d",
+    "name": "schema-type-drain",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "25 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "(unused — schema_type_drain.py returns wakeAgent=false. Deterministic backstop: remaps the safe/unambiguous non-canonical entity types to canonical (the pack's declared type_aliases (schema.yaml)), draining the part of schema-drift that needs no judgment.)",
+    "script": "schema_type_drain.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "d808abb7ff21",
+    "name": "source-backlink-drain",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "10 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": null,
+    "script": "source_backlink_drain.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "715b6e8b89be",
+    "name": "source-quality-backfill",
+    "max_iterations": 4,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "sources"
+      ],
+      "allowed_types": [
+        "source"
+      ],
+      "operations": [
+        "update",
+        "patch",
+        "converge"
+      ],
+      "required_fields": [
+        "type",
+        "reliability",
+        "credibility"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "per-selected-item",
+      "item_writes": "own-page"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "receipt_mode": "enforce",
+    "receipt_hash_mode": "readback",
+    "selection_manifest": "/opt/data/cron-plus/selections/source-quality-backfill.json",
+    "script": "select_unscored_sources.py",
+    "schedule": {
+      "kind": "cron",
+      "expr": "5,25,45 * * * *"
+    },
+    "enabled": true,
+    "deliver": "local",
+    "enabled_toolsets": [
+      "okengine",
+      "okengine-write-source-quality"
+    ],
+    "workdir": "/opt/vault"
+  },
+  {
+    "id": "e4edf6404316",
+    "name": "source-staleness-refresh",
+    "no_agent": true,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "sources"
+      ],
+      "allowed_types": [
+        "source"
+      ],
+      "operations": [
+        "update",
+        "patch",
+        "converge"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "run"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "30 4 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "select_source_staleness.py",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ]
+  },
+  {
+    "id": "b92e14499f21",
+    "name": "classify-new-sources",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "35 4 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "classify_sources.py",
+    "deliver": "local",
+    "no_agent": true,
+    "prompt": "Classify unclassified source pages into pack-sanctioned forecasting roles; pure script, wakeAgent=false. Manual bounded backfill: classify_sources.py --dry-run/--limit/--force."
+  },
+  {
+    "id": "855c0ca14699",
+    "name": "source-portfolio-refresh",
+    "no_agent": true,
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "45 4 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "source_portfolio_watch.py",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ]
+  },
+  {
+    "id": "394ffa6f9702",
+    "name": "tier-refresh",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "45 3 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Refresh the derived hot/warm/cold tier distribution dashboard (pure script, wakeAgent=false).",
+    "script": "/opt/data/scripts/tier_refresh.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "8d5dbb7a036c",
+    "name": "wiki-health-audit",
+    "prompt": "Read /opt/vault/CLAUDE.md and follow the Lint workflow exactly.\n\n**File rotation matters here**: per the vault's File rotation policy, lint output is one file per run, not one file per day. If a `wiki/lint-YYYY-MM-DD.md` (or any `wiki/lint-YYYY-MM-DD-v*.md`) already exists with today's date, write yours as the next version (`-v2`, `-v3`, etc. — increment from the highest existing). Do NOT overwrite prior runs; they're history for trend comparison.\n\nOutput covers: contradictions across pages not yet flagged, stale claims newer sources have superseded, orphan pages (no inbound links), concepts mentioned 3+ times without their own page, missing cross-references where obvious, open predictions whose resolves_by has passed without grading (flip to expired-ungraded and propose postmortem), suggested next questions and underrepresented source types/publishers for those questions.\n\n**Publisher drift check**: under §\"Publisher names — avoid drift\" in vault CLAUDE.md, the canonical publisher list is authoritative. Run `grep -h '^publisher:' /opt/vault/wiki/sources/*.md | sort | uniq -c | sort -rn`, then list any value with ≥2 sources that (a) is not in the canonical list AND (b) is not a composite \" / \"-joined or \"(...)\"-annotated co-attribution AND (c) appears to be a plausible drift variant of an existing canonical name. For each, propose either: (i) which canonical name absorbs it, or (ii) it's a genuinely new publisher that should be added to the canonical list. This goes in a `## Publisher drift` section near the top of the lint report. If zero drift candidates: write `## Publisher drift\\n\\nNone.` and move on.\n\n**Schema drift check**: run `python3 /opt/data/scripts/wiki_schema_audit.py` and paste its full markdown output (under the `## Schema drift audit` heading it produces) into the lint report immediately after the Publisher drift section. The script reports three things: (1) `type:` distribution across the wiki, (2) schema emergence — unsanctioned `type:` values split into canonization candidates (≥5 pages — vault is signaling a missing schema slot) vs. one-off drift (<5 pages — typos or experiments), and (3) structural conformance gaps — pages with a canonical type missing required fields (e.g. `type: trend` without `trend_status`). After pasting the report, add a `### Recommendations` subsection. For each canonization candidate, propose one of: canonize (add to vault CLAUDE.md type list with required fields), rename to an existing canonical type, or migrate pages off. For one-off drift, propose individual page fixes. For structural conformance gaps, identify whether the migration should be drained by a follow-up cron job (if mechanizable) or a human sweep (if it requires editorial judgment). **Do NOT modify any pages from this audit job** — this section produces a queue, not an action; the human or a dedicated migration job drains it.\n\nAlways include a top-of-file summary line: total broken wikilinks (with top 10 missing concepts by inbound-count), pages missing from index, frontmatter parse errors, and a delta vs the prior version if one exists.\n\nAppend log: `## [YYYY-MM-DD HH:MM UTC] lint | <one-line summary>` followed by `Full report: [[lint-YYYY-MM-DD-vN]]` (the version you just wrote).\n\nUpdate `wiki/index.md` to point at the latest lint version under the appropriate section.",
+    "script": "wiki_health_audit.py",
+    "schedule": {
+      "kind": "cron",
+      "expr": "0 20 * * 0"
+    },
+    "enabled": true,
+    "deliver": "local",
+    "no_agent": true,
+    "artifact_contract": {
+      "api": 1,
+      "min_artifacts": 1
+    },
+    "workdir": "/opt/vault"
+  },
+  {
+    "id": "b0d6e7c0a1b2",
+    "name": "budget-guard",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "*/10 * * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Engine spend cap: pause cost-bearing (agent) crons when token usage over the rolling window exceeds the configured budget; resume when it drops back. Pure script, wakeAgent=false. No-op unless OKENGINE_BUDGET_TOKENS/_USD is set.",
+    "script": "/opt/data/scripts/budget_guard.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "a55e3b1ec0de",
+    "name": "canonical-assemble",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "@jitter:weekly"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Assemble canonical entities from per-source observations (multi-source MDM; okengine#38). Pure script, wakeAgent=false, ZERO LLM tokens. Inert until a pack writes observations/.",
+    "script": "/opt/data/scripts/canonical_assemble.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "55bf76bfeb48",
+    "name": "ensure-readable",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "*/15 * * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "(unused — ensure_readable.py restores the g+r/o+r bit on any wiki/**.md a writer left owner-only, e.g. the file-tool-written daily brief, so the read-only reader can serve it.)",
+    "script": "ensure_readable.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "2c1945551dba",
+    "name": "usage-rollup",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "12 * * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Roll up per-model usage from cron run logs into the SQLite usage ledger (okengine#144); pure script, wakeAgent=false.",
+    "script": "/opt/data/scripts/usage_rollup.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "7e3d2a1b9c4f",
+    "name": "trends-refresh",
+    "max_iterations": 12,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "trends"
+      ],
+      "allowed_types": [
+        "trend"
+      ],
+      "operations": [
+        "create",
+        "update",
+        "converge"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": true,
+        "min_non_whitespace": 40
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "run"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "script": "select_trend_deltas.py",
+    "schedule": {
+      "kind": "cron",
+      "expr": "40 4 * * 1"
+    },
+    "enabled": true,
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ],
+    "workdir": "/opt/vault"
+  },
+  {
+    "id": "cf0a0d175800",
+    "name": "conformance-audit",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "35 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only content-conformance monitor (okengine#158); script writes the dashboard and emits wakeAgent=false.",
+    "script": "/opt/data/scripts/conformance_audit.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "0e11ab0c0d20",
+    "name": "relink-prose-sources",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "20 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Deterministic remediation (okengine#158): relink confidently-matchable prose sources to source-page refs; script-only, wakeAgent=false.",
+    "script": "/opt/data/scripts/relink_prose_sources.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "f1ee70ea1402",
+    "name": "fleet-health",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "*/15 * * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only fleet-health monitor (okengine#161): flags stale/errored/off-model lanes; writes the dashboard, wakeAgent=false.",
+    "script": "/opt/data/scripts/fleet_health.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "e0cf689d3a10",
+    "name": "collection-health",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "25 */6 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only collection telemetry projection (#274): source freshness, yield, failures, provenance mix, and publication-to-ingest latency; wakeAgent=false.",
+    "script": "/opt/data/scripts/collection_health.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "c1a8f4320e1f",
+    "name": "reference-integrity",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "35 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Exact-path relationship audit (#432): inventories missing targets and relocation candidates across frontmatter sources and body wikilinks; report-only by default, wakeAgent=false.",
+    "script": "/opt/data/scripts/reference_integrity.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "9c0a0d175840",
+    "name": "grounding-audit",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "40 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only source-grounding audit (trust floor): flags ungrounded/dangling entities; writes the dashboard, wakeAgent=false.",
+    "script": "/opt/data/scripts/grounding_audit.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "9rvaf3c2e17",
+    "name": "review-autoverify",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "45 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Deterministic evidence-graded clearing of needs_review (okengine#313): pure arithmetic over the pack's Admiralty source_registry (default 1xA or 2xB), refusing pages with conflicts/grounding failures/missing required fields; stamps auto_verified provenance. Runs BEFORE review-queue so the human queue reflects post-verify state. wakeAgent=false.",
+    "script": "/opt/data/scripts/review_autoverify.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "3f8c2a71d4e6",
+    "name": "condition-recheck",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "50 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Deterministic clearing of review flags whose defect has since been repaired (okengine#547): re-tests the specific condition recorded in wiki/_review-queue.md and the open review records (unresolvable wikilink, degenerate run, slug collision) and clears needs_review only when EVERY recorded reason re-tests clean. A page with no recorded reason, a non-mechanical reason, or any review_autoverify refusal is held. Runs between review-autoverify and review-reconcile. wakeAgent=false.",
+    "script": "/opt/data/scripts/condition_recheck.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "7c3e1b9d20a4",
+    "name": "review-reconcile",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "55 22 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Deterministic prune of wiki/_review-queue.md back to one outstanding row per live page (okengine#540): drops rows whose page exists nowhere (rejected creates queued by the collision path), rows whose page is no longer flagged and has no open review record, and replay duplicates; rewrites stale paths onto the post-reshard location. Refuses on an empty wiki. Runs AFTER review-autoverify so the night's clears are pruned in the same cycle, and BEFORE review-queue. wakeAgent=false.",
+    "script": "/opt/data/scripts/review_reconcile.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "4ev1e0a0d10",
+    "name": "review-queue",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "5 23 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only human-review queue (okengine#69): grounding-flagged + needs_review + unvetted high-stakes pages; writes the dashboard, wakeAgent=false.",
+    "script": "/opt/data/scripts/review_queue.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "b41d7e05c9a2",
+    "name": "registry-coverage",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "25 23 * * 1"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only census of why review-autoverify is not clearing (okengine#541): buckets every held page by the refusal review_autoverify would record, ranks ungraded publishers by the held pages each would release, and emits a proposed source_registry diff with grades left BLANK (assigning them is the human's call — the audit property of #313 depends on it). Separates vault-artifact and [[wikilink]]-form citations, which grading cannot fix. Runs weekly after the nightly review chain so it reflects post-autoverify state. wakeAgent=false.",
+    "script": "/opt/data/scripts/registry_coverage.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "19557421c6a7",
+    "name": "review-drain",
+    "max_iterations": 12,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "*"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "update",
+        "patch",
+        "append",
+        "converge",
+        "flag"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "run"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "20 23 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "/opt/data/scripts/select_review_drain.py",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ],
+    "prompt_file": "prompts/cron/review-drain.md"
+  },
+  {
+    "id": "09e8a70de500",
+    "name": "operator-dashboard",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "30 */3 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only operator home (okengine#60): rolls up engine + vault health dashboards; wakeAgent=false.",
+    "script": "/opt/data/scripts/operator_dashboard.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "4ea170e0900d",
+    "name": "health-export",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "7,22,37,52 * * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only observability export (okengine#64): Prometheus metrics + transition alerts; wakeAgent=false.",
+    "script": "/opt/data/scripts/health_export.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "b0034b89ce07",
+    "name": "observability-validation",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "12,27,42,57 * * * *"
+    },
+    "after": [
+      "fleet-health",
+      "health-export"
+    ],
+    "workdir": "/opt/vault",
+    "prompt": "Validate live observability artifacts for freshness, non-empty measurements, and cross-surface agreement; wakeAgent=false.",
+    "script": "/opt/data/scripts/observability_validate.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "70c0b69cc497",
+    "name": "deployment-validate",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "10 12 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "deployment_validate.py",
+    "no_agent": true,
+    "deliver": "local"
+  },
+  {
+    "id": "8c38eae908b2",
+    "name": "content-lint",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "0 4 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only content-quality monitor: flags degenerate generations (repetition-loop word-salad, code-switching CJK-fusion); script writes wiki/operational/content-lint.md and emits wakeAgent=false.",
+    "script": "content_lint.py",
+    "no_agent": true,
+    "deliver": "local"
+  },
+  {
+    "id": "4c6a0cc42561",
+    "name": "render-lint",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "30 3 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Report-only render-surface monitor: crawls every page through the reader and flags rendered-output defects (leaked builder markup, literal wikilinks, broken embeds); writes wiki/operational/render-lint.md and emits wakeAgent=false.",
+    "script": "render_lint.py",
+    "no_agent": true,
+    "deliver": "local"
+  },
+  {
+    "id": "b554841c2a05",
+    "name": "daily-brief",
+    "max_iterations": 24,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "briefings"
+      ],
+      "allowed_types": [
+        "briefing"
+      ],
+      "operations": [
+        "create",
+        "update",
+        "converge"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": true,
+        "min_non_whitespace": 100
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "run"
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_contract_inventory.py"
+    ],
+    "script": "select_daily_brief.py",
+    "schedule": {
+      "kind": "cron",
+      "expr": "@morning:30"
+    },
+    "enabled": true,
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ],
+    "workdir": "/opt/vault"
+  },
+  {
+    "id": "5d18695e5731",
+    "name": "corpus-audit",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "45 4 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "/opt/data/scripts/corpus_audit.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "0a1dd91c2830",
+    "name": "policy-audit",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "15 5 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Deterministic policy catalog validation, corpus audit, coverage artifact, and Cockpit policy-health refresh.",
+    "script": "policy_audit.py",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "5d58b1529df2",
+    "name": "model-write-repair-drain",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "10,40 * * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "model_write_repair.py",
+    "max_iterations": 12,
+    "timeout": 900,
+    "selection_manifest": "/opt/data/cron-plus/selections/model-write-repair-drain.json",
+    "deliver": "local",
+    "enabled_toolsets": [
+      "file_read",
+      "todo",
+      "okengine-write",
+      "okengine"
+    ],
+    "receipt_hash_mode": "readback",
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "*"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "update",
+        "converge",
+        "flag"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "per-selected-item",
+      "item_writes": "own-page"
+    },
+    "receipt_mode": "enforce",
+    "adversarial_fixtures": [
+      "tests/cron/test_model_write_repair.py",
+      "tests/test_write_server.py"
+    ],
+    "audit_markers": [],
+    "prompt_file": "prompts/cron/model-write-repair-drain.md"
+  },
+  {
+    "id": "7c1f9a2b4e63",
+    "name": "lane-toolcall-probe",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "@jitter:daily"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Verify every write lane's ACTUAL tool array still yields structured tool calls from the serving endpoint. A stack that generates a correct call but fails to parse it returns prose with finish_reason=stop, so the lane writes nothing and the run still looks successful (okengine#518). Pure script, wakeAgent=false.",
+    "script": "/opt/data/scripts/probe_lane_toolcalls.py",
+    "deliver": "local",
+    "no_agent": true,
+    "env": {
+      "OKENGINE_PROBE_CRON": "1",
+      "OKENGINE_PROBE_REPS": "1"
+    }
+  },
+  {
+    "id": "45ebbc27afd2",
+    "name": "source-normalize",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "45 5 * * *"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "Maintainer drain: repair page references that a reshard stranded, and lift body-only `[[sources/...]]` citations into the `sources:` frontmatter. Runs AFTER reshard-oversized (00:45) -- repairing pointers before the move that strands them is backwards -- and OUTSIDE the 01:00-02:59 America/New_York DST window, where a once-daily lane is skipped entirely on spring-forward. Pure script, wakeAgent=false.",
+    "script": "/opt/data/scripts/source_normalize.py",
+    "timeout": 1800,
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "e82b7ef4bf3b",
+    "name": "rotate-wiki-log",
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "10 3 * * *"
+    },
+    "workdir": "/opt/vault",
+    "script": "rotate_wiki_log.py",
+    "prompt": "[SILENT]",
+    "deliver": "local",
+    "no_agent": true
+  },
+  {
+    "id": "d0204f68b139",
+    "name": "dedup-same-url",
+    "no_agent": true,
+    "output_contract": {
+      "api": 1,
+      "allowed_namespaces": [
+        "*"
+      ],
+      "allowed_types": [
+        "*"
+      ],
+      "operations": [
+        "update",
+        "converge",
+        "tombstone",
+        "flag"
+      ],
+      "required_fields": [
+        "type"
+      ],
+      "required_relationships": [],
+      "body": {
+        "required": false,
+        "min_non_whitespace": 0
+      },
+      "unknown_fields": "reject",
+      "unresolved_links": "review",
+      "placeholder_links": "reject",
+      "completion": "run",
+      "identity_edit": {
+        "fields": [
+          "citations"
+        ]
+      }
+    },
+    "adversarial_fixtures": [
+      "tests/cron/test_dedup_same_url.py"
+    ],
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "15 5 * * 0"
+    },
+    "workdir": "/opt/vault",
+    "expect": {"drains": {"max_stalled_runs": 2}},
+    "script": "dedup_same_url.py",
+    "deliver": "local"
+  },
+  {
+    "id": "a34b58225864",
+    "name": "emerging-topics",
+    "no_agent": true,
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "35 0 * * *"
+    },
+    "workdir": "/opt/vault",
+    "expect": {"maintains": {"artifact": "wiki/dashboards/emerging-topics.md", "max_age": "3x"}},
+    "script": "emerging_topics.py",
+    "timeout": 1800,
+    "deliver": "local"
+  },
+  {
+    "id": "bd83c3c36b6f",
+    "name": "brief-coverage",
+    "no_agent": true,
+    "enabled": true,
+    "schedule": {
+      "kind": "cron",
+      "expr": "20 13 * * *"
+    },
+    "workdir": "/opt/vault",
+    "expect": {"maintains": {"artifact": "wiki/dashboards/brief-coverage.md", "max_age": "3x"}},
+    "script": "brief_coverage.py",
+    "deliver": "local"
+  }
+]

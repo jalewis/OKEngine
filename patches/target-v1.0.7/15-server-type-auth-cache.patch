@@ -1,0 +1,213 @@
+diff --git a/agent/model_metadata.py b/agent/model_metadata.py
+index b2d7c9cfc739954541ca3230e070fab69cac8359..18a29c053f9bf53afa45f5f05d08ab854baac1ff 100644
+--- a/agent/model_metadata.py
++++ b/agent/model_metadata.py
+@@ -739,16 +739,21 @@ def detect_local_server_type(base_url: str, api_key: object = "") -> Optional[st
+         return None
+     server_url = _server_root(normalized)
+     lmstudio_url = _lmstudio_server_root(normalized)
+-    cached = _endpoint_probe_path_cache.get(server_url)
++    # okengine 15: the verdict belongs to the credential that observed it (same keys as the /models memo).
++    from agent.model_metadata_memo_keys import endpoint_disk_slot, endpoint_memo_key
++    _memo = endpoint_memo_key(server_url, api_key)
++    cache_key = f"{server_url} [{_memo[1]}]" if _memo[1] else server_url
++    disk_key = endpoint_disk_slot(_memo)
++    cached = _endpoint_probe_path_cache.get(cache_key)
+     if cached is not None and (time.monotonic() - cached[1]) < (_ENDPOINT_PROBE_TTL_SECONDS if cached[0] is not None else _ENDPOINT_PROBE_FAILURE_TTL_SECONDS):
+         return cached[0]
+     # Blackholed host: skip the waterfall. Deliberately NOT written to the
+     # hour-long verdict cache, which would pin "undetected" after it comes back.
+     if _endpoint_blackholed(server_url):
+         return None
+-    disk_hit = _local_probe_disk_get("server_type", server_url)
++    disk_hit = _local_probe_disk_get("server_type", disk_key) if disk_key is not None else None
+     if isinstance(disk_hit, str):
+-        _endpoint_probe_path_cache[server_url] = (disk_hit, time.monotonic())
++        _endpoint_probe_path_cache[cache_key] = (disk_hit, time.monotonic())
+         return disk_hit
+     # Most specific first: (name, paths tried until one answers 200, body check). LM Studio answers /api/tags
+     # with {"error": ...} and 200, so Ollama's body must carry "models"; older llama.cpp builds have no /v1 prefix.
+@@ -759,6 +764,7 @@ def detect_local_server_type(base_url: str, api_key: object = "") -> Optional[st
+         ("vllm", (f"{server_url}/version",), lambda r: "version" in r.json()),
+     )
+     result: Optional[str] = None
++    server_busy = False  # okengine 15: a 5xx leg (pool at capacity) is not an "undetected" verdict
+     try:
+         with httpx.Client(timeout=2.0, headers=_auth_headers(api_key, base_url), verify=model_metadata_http.resolve_verify(base_url)) as client:
+             for name, urls, check in waterfall:
+@@ -770,6 +776,7 @@ def detect_local_server_type(base_url: str, api_key: object = "") -> Optional[st
+                     if r.status_code == 200 and check(r):
+                         result = name
+                         break
++                    server_busy = server_busy or r.status_code >= 500
+                 except Exception as exc:
+                     # A connect timeout condemns the host: skip the remaining legs.
+                     if _is_connect_timeout(exc):
+@@ -777,10 +784,12 @@ def detect_local_server_type(base_url: str, api_key: object = "") -> Optional[st
+                         raise
+     except Exception:
+         pass
++    if result is None and server_busy:
++        return None
+     # Negative verdict in memory only (never on disk — failures are often transient).
+-    _endpoint_probe_path_cache[server_url] = (result, time.monotonic())
+-    if result is not None:
+-        _local_probe_disk_put("server_type", server_url, result)
++    _endpoint_probe_path_cache[cache_key] = (result, time.monotonic())
++    if result is not None and disk_key is not None:
++        _local_probe_disk_put("server_type", disk_key, result)
+     return result
+ 
+ 
+diff --git a/tests/agent/test_okengine_server_type_auth_scope.py b/tests/agent/test_okengine_server_type_auth_scope.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..21736d9b52f3822e6d36cf9cc0f1159b136e7c95
+--- /dev/null
++++ b/tests/agent/test_okengine_server_type_auth_scope.py
+@@ -0,0 +1,146 @@
++"""okengine 15: a local server-type verdict is scoped to the credential that observed it."""
++
++import httpx
++
++from agent import model_metadata as metadata
++
++
++def test_negative_server_type_cache_is_key_scoped_across_profiles(monkeypatch, tmp_path):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    metadata._endpoint_probe_path_cache.clear()
++    metadata._endpoint_blackhole_cache.clear()
++    requests = []
++
++    def respond(request):
++        requests.append((request.url.path, request.headers.get("authorization")))
++        if request.headers.get("authorization") != "Bearer good-key":
++            return httpx.Response(401)
++        if request.url.path == "/api/tags":
++            return httpx.Response(200, json={"models": []})
++        return httpx.Response(404)
++
++    real_client = httpx.Client
++    monkeypatch.setattr(
++        httpx, "Client",
++        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
++    )
++    endpoint = "http://localserver:8123/v1"
++    assert metadata.detect_local_server_type(endpoint, api_key="bad-key") is None
++    calls_after_bad = len(requests)
++    assert metadata.detect_local_server_type(endpoint + "/", api_key="good-key") == "ollama", (
++        "a 401 under one profile must not be reused as the next profile's capability verdict")
++    assert len(requests) > calls_after_bad
++
++
++def test_positive_disk_server_type_cache_is_key_scoped_and_contains_no_secret(monkeypatch, tmp_path):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    metadata._endpoint_probe_path_cache.clear()
++    metadata._endpoint_blackhole_cache.clear()
++    requests = []
++
++    def respond(request):
++        requests.append(request.headers.get("authorization"))
++        if request.headers.get("authorization") == "Bearer good-key":
++            if request.url.path == "/api/tags":
++                return httpx.Response(200, json={"models": []})
++            return httpx.Response(404)
++        return httpx.Response(401)
++
++    real_client = httpx.Client
++    monkeypatch.setattr(
++        httpx, "Client",
++        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
++    )
++    endpoint = "http://localserver:8124/v1"
++    assert metadata.detect_local_server_type(endpoint, api_key="good-key") == "ollama"
++    calls_after_good = len(requests)
++    metadata._endpoint_probe_path_cache.clear()  # simulate a fresh worker using the disk L2
++    assert metadata.detect_local_server_type(endpoint, api_key="bad-key") is None
++    assert len(requests) > calls_after_good, "the good-key disk result must not serve bad-key"
++    assert "good-key" not in str(metadata._endpoint_probe_path_cache)
++    disk = metadata._local_probe_disk_cache_path()
++    assert "good-key" not in disk.read_text(encoding="utf-8")
++
++
++def _mock_client(monkeypatch, respond):
++    real_client = httpx.Client
++    monkeypatch.setattr(
++        httpx, "Client",
++        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
++    )
++
++
++def _fresh(monkeypatch, tmp_path):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    metadata._endpoint_probe_path_cache.clear()
++    metadata._endpoint_blackhole_cache.clear()
++
++
++def test_token_source_without_identity_is_never_written_to_disk(monkeypatch, tmp_path):
++    """Rebased on upstream's endpoint_memo_key: a token source with no stable ``cache_identity``
++    gets an in-process slot of its own and no disk slot, so another source never reuses it."""
++    _fresh(monkeypatch, tmp_path)
++    requests = []
++
++    def respond(request):
++        requests.append(request.headers.get("authorization"))
++        if request.headers.get("authorization") == "Bearer good-key":
++            return (httpx.Response(200, json={"models": []})
++                    if request.url.path == "/api/tags" else httpx.Response(404))
++        return httpx.Response(401)
++
++    _mock_client(monkeypatch, respond)
++    endpoint = "http://localserver:8125/v1"
++    bad_source, good_source = (lambda: "bad-key"), (lambda: "good-key")
++    assert metadata.detect_local_server_type(endpoint, api_key=bad_source) is None
++    before = len(requests)
++    assert metadata.detect_local_server_type(endpoint, api_key=good_source) == "ollama"
++    assert len(requests) > before, "one token source's 401 must not answer another source"
++    disk = metadata._local_probe_disk_cache_path()
++    assert not disk.exists() or "ollama" not in disk.read_text(encoding="utf-8")
++
++
++def test_keyless_probe_keeps_the_bare_url_slot(monkeypatch, tmp_path):
++    _fresh(monkeypatch, tmp_path)
++    _mock_client(monkeypatch, lambda request: (
++        httpx.Response(200, json={"models": []}) if request.url.path == "/api/tags" else httpx.Response(404)))
++    assert metadata.detect_local_server_type("http://localserver:8126/v1") == "ollama"
++    assert list(metadata._endpoint_probe_path_cache) == ["http://localserver:8126"]
++
++
++def test_busy_pool_5xx_is_not_cached_as_undetected(monkeypatch, tmp_path):
++    """A pool at capacity answers every leg with 503: that is not an "undetected" verdict, so the
++    next lookup probes again instead of losing llama.cpp detection for the failure TTL."""
++    _fresh(monkeypatch, tmp_path)
++    state = {"busy": True}
++    requests = []
++
++    def respond(request):
++        requests.append(request.url.path)
++        if state["busy"]:
++            return httpx.Response(503)
++        if request.url.path == "/v1/props":
++            return httpx.Response(200, json={"default_generation_settings": {}})
++        return httpx.Response(404)
++
++    _mock_client(monkeypatch, respond)
++    endpoint = "http://localserver:8127/v1"
++    assert metadata.detect_local_server_type(endpoint, api_key="k") is None
++    state["busy"] = False
++    assert metadata.detect_local_server_type(endpoint, api_key="k") == "llamacpp"
++
++
++def test_genuine_undetected_verdict_is_still_cached(monkeypatch, tmp_path):
++    _fresh(monkeypatch, tmp_path)
++    requests = []
++
++    def respond(request):
++        requests.append(request.url.path)
++        return httpx.Response(404)
++
++    _mock_client(monkeypatch, respond)
++    endpoint = "http://localserver:8128/v1"
++    assert metadata.detect_local_server_type(endpoint, api_key="k") is None
++    before = len(requests)
++    assert metadata.detect_local_server_type(endpoint, api_key="k") is None
++    assert len(requests) == before, "an all-404 waterfall stays memoized for the failure TTL"

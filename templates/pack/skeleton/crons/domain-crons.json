@@ -1,0 +1,24 @@
+[
+  {
+    "id": "{{CRON_ID_1}}",
+    "name": "{{PACK}}-feed-fetch",
+    "enabled": true,
+    "_note": "Enabled by default but HARMLESS until you populate feeds.opml: feed-fetch runs on schedule and makes ZERO upstream calls while the feed list is empty (it logs a clean 'no feeds' no-op). Populate feeds/feeds.opml to start ingesting. The `@jitter:2h` schedule is expanded to a concrete cron with a RANDOM minute at install (framework init/pull), so installs don't synchronize once feeds are live.",
+    "schedule": {
+      "kind": "cron",
+      "expr": "@jitter:2h"
+    },
+    "workdir": "/opt/vault",
+    "prompt": "{{PACK}} feed pull: fetch the {{DOMAIN}} OPML into raw/{{DOMAIN}}/ for the ingest lane. Pure script, wakeAgent=false.",
+    "script": "/opt/data/scripts/{{PACK_UNDERSCORE}}_feed_fetch.py",
+    "deliver": "local",
+    "no_agent": true,
+    "expect": {
+      "maintains": {
+        "artifact": "raw/{{DOMAIN}}",
+        "max_age": "12x"
+      }
+    },
+    "_expect_note": "What 'working' means for this lane (docs/lane-expectations.md): the newest capture under raw/{{DOMAIN}} is younger than 12 schedule cadences. Until feeds.opml is populated it reads 'never met' on the fleet-health dashboard — which is true."
+  }
+]

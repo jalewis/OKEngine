@@ -1,0 +1,55 @@
+{
+  "concept-backfill": {
+    "prompt_file": "prompts/concept-backfill.md"
+  },
+  "daily-brief": {
+    "prompt_file": "prompts/daily-brief.md"
+  },
+  "entity-backfill": {
+    "prompt_file": "prompts/entity-backfill.md"
+  },
+  "page-quality-enrich": {
+    "prompt_file": "prompts/page-quality-enrich.md"
+  },
+  "raw-backfill": {
+    "output_contract": {
+      "allowed_namespaces": [
+        "sources"
+      ],
+      "allowed_types": [
+        "source"
+      ],
+      "api": 1,
+      "body": {
+        "min_non_whitespace": 80,
+        "required": true
+      },
+      "completion": "per-selected-item",
+      "operations": [
+        "create",
+        "update",
+        "converge"
+      ],
+      "placeholder_links": "reject",
+      "required_fields": [
+        "type",
+        "raw",
+        "publisher",
+        "published"
+      ],
+      "required_relationships": [],
+      "unknown_fields": "reject",
+      "unresolved_links": "reject"
+    },
+    "prompt_file": "prompts/raw-backfill.md"
+  },
+  "schema-classify-drain": {
+    "prompt_file": "prompts/schema-classify-drain.md"
+  },
+  "source-quality-backfill": {
+    "prompt_file": "prompts/source-quality-backfill.md"
+  },
+  "trends-refresh": {
+    "prompt_file": "prompts/trends-refresh.md"
+  }
+}

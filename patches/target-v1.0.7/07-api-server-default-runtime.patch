@@ -1,0 +1,384 @@
+diff --git a/gateway/platforms/api_server.py b/gateway/platforms/api_server.py
+index eaccf90d04524ceaef0aa3bfd4875a4c70d2fd65..bf9817dc6799f0e09d8203a6ca048d452c989dab 100644
+--- a/gateway/platforms/api_server.py
++++ b/gateway/platforms/api_server.py
+@@ -2077,8 +2077,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+         route_provider = _clean_request_string(route_cfg.get("provider"))
+         session_key = gateway_session_key or session_id
+         session_row_model = _clean_request_string(session_model)
+-        current_provider = _clean_request_string(runtime_kwargs.get("provider"))
+         session_override = None if confirmed_runtime_lock else self._session_model_override_for(session_key)
++        if not (request_provider or route_provider or (
++                session_override and _clean_request_string(session_override.get("provider")))):
++            # okengine 07: the API inference default replaces the bulk runtime, fail closed.
++            from gateway.platforms.api_server_okengine_inference import okengine_api_inference_default
++            model = okengine_api_inference_default(runtime_kwargs, model)
++        current_provider = _clean_request_string(runtime_kwargs.get("provider"))
+         # Model-string precedence (override > session-persisted > global) is owned by
+         # hermes_cli.model_switch.resolve_effective_model.
+         from hermes_cli.model_switch import resolve_effective_model
+@@ -2115,7 +2120,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+                 # global provider's credentials.
+                 applied = self._apply_provider_runtime(
+                     runtime_kwargs, effective_provider, target_model=effective_model,
+-                    required=bool(request_provider) or confirmed_runtime_lock or require_selected_provider)
++                    required=bool(request_provider or route_provider) or confirmed_runtime_lock
++                    or require_selected_provider)
+             if not applied and effective_provider and effective_provider != current_provider:
+                 runtime_kwargs["provider"] = effective_provider
+             model = effective_model
+diff --git a/gateway/platforms/api_server_okengine_inference.py b/gateway/platforms/api_server_okengine_inference.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cec9587acc82c8dc8112915902059565f818c2a2
+--- /dev/null
++++ b/gateway/platforms/api_server_okengine_inference.py
+@@ -0,0 +1,73 @@
++"""OKEngine: an API-server inference default independent of the gateway (cron/bulk) default.
++
++``API_SERVER_INFERENCE_PROVIDER`` / ``API_SERVER_INFERENCE_MODEL`` select the interactive
++api_server model and runtime. Both empty means the gateway default. Resolution fails closed: an
++API turn never runs on the bulk route's base_url, key, request body, or mode when the
++API-specific route cannot be resolved.
++"""
++from __future__ import annotations
++
++import os
++from contextlib import suppress
++from typing import Any, Dict
++
++
++def _clean(value: Any) -> str:
++    return value.strip() if isinstance(value, str) else ""
++
++
++def okengine_api_inference_default(runtime_kwargs: Dict[str, Any], model: str) -> str:
++    """Replace ``runtime_kwargs`` with the API inference route in place; return its model.
++
++    Raises ``_ProviderAuthResolutionError`` (a controlled API response) when the configured API
++    route cannot be resolved, instead of leaving the bulk route in place.
++    """
++    from gateway.platforms.api_server import _ProviderAuthResolutionError
++
++    api_model = _clean(os.getenv("API_SERVER_INFERENCE_MODEL"))
++    api_provider = _clean(os.getenv("API_SERVER_INFERENCE_PROVIDER"))
++    if not api_model and not api_provider:
++        return model
++    provider = (api_provider or _clean(runtime_kwargs.get("requested_provider"))
++                or _clean(runtime_kwargs.get("provider")))
++    if not provider:
++        raise _ProviderAuthResolutionError(
++            "API_SERVER_INFERENCE_MODEL requires a resolvable API provider")
++    from hermes_cli.runtime_provider import (
++        format_runtime_provider_error, is_routable_provider, resolve_runtime_provider)
++    from gateway.run import _runtime_agent_kwargs
++    if api_provider and api_provider.lower() not in ("auto", "custom") and not is_routable_provider(api_provider):
++        raise _ProviderAuthResolutionError(
++            f"API server inference provider {api_provider!r} is not a configured route")
++    try:
++        resolved = resolve_runtime_provider(requested=provider, target_model=api_model or None)
++    except Exception as exc:
++        raise _ProviderAuthResolutionError(format_runtime_provider_error(exc)) from exc
++    if not isinstance(resolved, dict) or not _clean(resolved.get("provider")):
++        raise _ProviderAuthResolutionError(
++            f"API server inference provider {provider!r} resolved no usable runtime")
++    if api_provider and resolved.get("provider") == "openrouter" and api_provider.lower() != "openrouter":
++        raise _ProviderAuthResolutionError(
++            f"API server inference provider {api_provider!r} unexpectedly fell back to OpenRouter")
++    if api_provider and _clean(resolved.get("requested_provider")) not in ("", api_provider):
++        raise _ProviderAuthResolutionError(
++            f"API server inference provider {api_provider!r} resolved an unexpected route")
++    if api_provider and not api_model:
++        with suppress(Exception):
++            from hermes_cli.models import get_default_model_for_provider
++            api_model = _clean(get_default_model_for_provider(api_provider))
++        api_model = api_model or _clean(resolved.get("model"))
++        if not api_model:
++            raise _ProviderAuthResolutionError(
++                "API_SERVER_INFERENCE_PROVIDER requires API_SERVER_INFERENCE_MODEL "
++                "or a provider default model")
++    # Replace, do not merely overlay non-null values: a different provider must not inherit the
++    # bulk route's base_url, key, request body, or mode.
++    runtime_kwargs.update(_runtime_agent_kwargs(resolved))
++    if api_provider and not runtime_kwargs.get("requested_provider"):
++        runtime_kwargs["requested_provider"] = api_provider
++    capabilities = resolved.get("capabilities")
++    runtime_kwargs["capabilities"] = (
++        {k: v for k, v in capabilities.items() if isinstance(k, str) and isinstance(v, bool)}
++        if isinstance(capabilities, dict) else {})
++    return api_model or model
+diff --git a/tests/gateway/test_okengine_api_server_default_model.py b/tests/gateway/test_okengine_api_server_default_model.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6568b37a2750bc1310f8ab43e56168319735b14
+--- /dev/null
++++ b/tests/gateway/test_okengine_api_server_default_model.py
+@@ -0,0 +1,270 @@
++"""okengine 07: API chat defaults can differ from bulk gateway defaults without stale credentials."""
++
++import sys
++from types import SimpleNamespace
++from unittest.mock import create_autospec
++
++import pytest
++
++import run_agent
++from gateway.config import PlatformConfig
++from gateway.platforms.api_server import APIServerAdapter, _ProviderAuthResolutionError
++from gateway.platforms.api_server_okengine_inference import okengine_api_inference_default
++from hermes_cli.runtime_provider import resolve_runtime_provider, is_routable_provider
++
++_BULK = {
++    "provider": "local", "requested_provider": "local", "base_url": "http://local.test/v1",
++    "api_key": "local-key", "api_mode": "chat_completions", "command": None,
++    "args": [], "credential_pool": None, "request_overrides": {"temperature": 0.1},
++    "capabilities": {"vision": True},
++}
++
++
++def _resolve_factory(calls):
++    def resolve(*, requested=None, target_model=None, **_kwargs):
++        calls.append((requested, target_model))
++        if requested == "broken":
++            raise RuntimeError("provider not configured")
++        return {
++            "provider": requested, "requested_provider": requested,
++            "base_url": f"https://{requested}.test/v1" if requested != "local" else "http://local.test/v1",
++            "api_key": f"{requested}-key", "api_mode": "chat_completions",
++            "command": None, "args": [], "credential_pool": None,
++            "request_overrides": None, "capabilities": {},
++        }
++    return resolve
++
++
++def _disposable_adapter(monkeypatch, routes=None):
++    captured = []
++    calls = []
++    real_agent_class = run_agent.AIAgent
++    agent = create_autospec(real_agent_class, instance=True)
++
++    def construct(**kwargs):
++        captured.append(kwargs)
++        agent.model = kwargs["model"]
++        agent.provider = kwargs["provider"]
++        return agent
++
++    monkeypatch.setattr(run_agent, "AIAgent", create_autospec(real_agent_class, side_effect=construct))
++    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs", lambda: dict(_BULK))
++    monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda: "bulk-model")
++    monkeypatch.setattr("gateway.run._load_gateway_config", dict)
++    monkeypatch.setattr("gateway.run._current_max_iterations", lambda: 10)
++    monkeypatch.setattr("gateway.run.GatewayRunner._load_reasoning_config",
++                        staticmethod(lambda _model="": None))
++    monkeypatch.setattr("gateway.run.GatewayRunner._load_fallback_model", staticmethod(lambda: None))
++    monkeypatch.setattr("tools.toolsets._get_platform_tools", lambda *_args: set())
++    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
++                        create_autospec(resolve_runtime_provider, side_effect=_resolve_factory(calls)))
++    monkeypatch.setattr("hermes_cli.runtime_provider.is_routable_provider",
++                        create_autospec(is_routable_provider, side_effect=lambda _name: True))
++    monkeypatch.setattr("hermes_cli.runtime_provider._get_model_config", lambda: {"provider": "local"})
++    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"model_routes": routes or {}}))
++    monkeypatch.setattr(adapter, "_ensure_store", lambda: None)
++    monkeypatch.setattr(adapter, "_session_model_override_for", lambda *_: None)
++    return adapter, captured, calls
++
++
++def _clear_env(monkeypatch):
++    monkeypatch.delenv("API_SERVER_INFERENCE_PROVIDER", raising=False)
++    monkeypatch.delenv("API_SERVER_INFERENCE_MODEL", raising=False)
++
++
++def test_model_only_override_keeps_provider_but_changes_api_default(monkeypatch):
++    adapter, captured, calls = _disposable_adapter(monkeypatch)
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "interactive-model")
++    monkeypatch.delenv("API_SERVER_INFERENCE_PROVIDER", raising=False)
++    adapter._create_agent(session_id="api-chat")
++    assert captured[0]["model"] == "interactive-model"
++    assert captured[0]["provider"] == "local"
++    assert calls == [("local", "interactive-model")]
++
++
++def test_provider_and_model_override_replace_full_runtime_tuple(monkeypatch):
++    adapter, captured, calls = _disposable_adapter(monkeypatch)
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "deepseek")
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "deepseek-flash")
++    adapter._create_agent(session_id="api-chat")
++    kwargs = captured[0]
++    assert kwargs["model"] == "deepseek-flash"
++    assert kwargs["provider"] == kwargs["requested_provider"] == "deepseek"
++    assert kwargs["base_url"] == "https://deepseek.test/v1"
++    assert kwargs["api_key"] == "deepseek-key"
++    assert kwargs["request_overrides"] is None and kwargs["capabilities"] == {}
++    assert calls == [("deepseek", "deepseek-flash")]
++
++
++def test_explicit_provider_resolution_failure_never_falls_back_to_bulk(monkeypatch):
++    adapter, captured, _calls = _disposable_adapter(monkeypatch)
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "broken")
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "interactive-model")
++    with pytest.raises(_ProviderAuthResolutionError, match="provider not configured"):
++        adapter._create_agent(session_id="api-chat")
++    assert not captured
++
++
++def test_provider_only_override_uses_its_own_default_model(monkeypatch):
++    adapter, captured, calls = _disposable_adapter(monkeypatch)
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "deepseek")
++    monkeypatch.delenv("API_SERVER_INFERENCE_MODEL", raising=False)
++    monkeypatch.setattr("hermes_cli.models.get_default_model_for_provider",
++                        lambda name: "deepseek-flash" if name == "deepseek" else None)
++    adapter._create_agent(session_id="api-chat")
++    assert captured[0]["model"] == "deepseek-flash"
++    assert captured[0]["provider"] == "deepseek"
++    assert calls == [("deepseek", None)]
++
++
++def test_provider_only_without_default_model_is_refused(monkeypatch):
++    adapter, captured, _calls = _disposable_adapter(monkeypatch)
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "deepseek")
++    monkeypatch.delenv("API_SERVER_INFERENCE_MODEL", raising=False)
++    monkeypatch.setattr("hermes_cli.models.get_default_model_for_provider", lambda _name: None)
++    with pytest.raises(_ProviderAuthResolutionError, match="requires API_SERVER_INFERENCE_MODEL"):
++        adapter._create_agent(session_id="api-chat")
++    assert not captured
++
++
++def test_per_request_provider_and_model_win_over_api_default(monkeypatch):
++    adapter, captured, calls = _disposable_adapter(monkeypatch)
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "deepseek")
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "deepseek-flash")
++    adapter._create_agent(session_id="api-chat", requested_model="other-chat",
++                          requested_provider="other")
++    assert captured[0]["model"] == "other-chat"
++    assert captured[0]["provider"] == "other"
++    assert captured[0]["base_url"] == "https://other.test/v1"
++    # The API default is never resolved under an explicit per-request provider.
++    assert calls == [("other", "other-chat")]
++
++
++def test_unconfigured_api_default_preserves_bulk_runtime(monkeypatch):
++    adapter, captured, calls = _disposable_adapter(monkeypatch)
++    _clear_env(monkeypatch)
++    adapter._create_agent(session_id="api-chat")
++    assert captured[0]["model"] == "bulk-model"
++    assert captured[0]["provider"] == "local"
++    assert captured[0]["request_overrides"] == {"temperature": 0.1}
++    assert calls == []
++
++
++def test_unknown_explicit_api_provider_is_refused_before_paid_fallback(monkeypatch):
++    adapter, captured, calls = _disposable_adapter(monkeypatch)
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "missing-provider")
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "interactive-model")
++    monkeypatch.setattr("hermes_cli.runtime_provider.is_routable_provider",
++                        create_autospec(is_routable_provider, return_value=False))
++    with pytest.raises(_ProviderAuthResolutionError, match="not a configured route"):
++        adapter._create_agent(session_id="api-chat")
++    assert not captured and not calls
++
++
++def test_unexpected_openrouter_fallback_is_refused_for_named_provider(monkeypatch):
++    adapter, captured, _calls = _disposable_adapter(monkeypatch)
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "deepseek")
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "deepseek-flash")
++
++    def fallback(*, requested=None, target_model=None, **_kwargs):
++        return {"provider": "openrouter", "requested_provider": requested,
++                "base_url": "https://openrouter.test/v1", "api_key": "fallback-key"}
++    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
++                        create_autospec(resolve_runtime_provider, side_effect=fallback))
++    with pytest.raises(_ProviderAuthResolutionError, match="fell back to OpenRouter"):
++        adapter._create_agent(session_id="api-chat")
++    assert not captured
++
++
++def test_model_route_with_unresolvable_provider_fails_closed_on_session_turn_path(monkeypatch):
++    """The session-API turn path (``prepare_api_runtime``) selects on the full bulk runtime without
++    ``require_selected_provider``; a route provider that cannot resolve must raise, never keep the
++    bulk base_url and key under the route's provider name."""
++    adapter, _captured, _calls = _disposable_adapter(
++        monkeypatch, routes={"chat": {"model": "routed-model", "provider": "broken"}})
++    _clear_env(monkeypatch)
++    runtime = dict(_BULK)
++    with pytest.raises(_ProviderAuthResolutionError, match="provider not configured"):
++        adapter._select_agent_runtime(
++            runtime, "bulk-model", requested_model=None, requested_provider=None,
++            route=adapter._resolve_route("chat"), session_model=None, confirmed_runtime_lock=False,
++            gateway_session_key=None, session_id=None)
++    assert runtime["base_url"] == _BULK["base_url"]  # untouched, and no agent can be built from it
++
++
++def test_api_default_applies_on_session_turn_path(monkeypatch):
++    adapter, _captured, calls = _disposable_adapter(monkeypatch)
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "deepseek")
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "deepseek-flash")
++    runtime = dict(_BULK)
++    model, *_ = adapter._select_agent_runtime(
++        runtime, "bulk-model", requested_model=None, requested_provider=None, route=None,
++        session_model=None, confirmed_runtime_lock=False, gateway_session_key=None, session_id=None)
++    assert model == "deepseek-flash"
++    assert runtime["provider"] == "deepseek" and runtime["base_url"] == "https://deepseek.test/v1"
++    assert runtime["request_overrides"] is None
++    assert calls == [("deepseek", "deepseek-flash")]
++
++
++def test_model_route_alias_model_wins_over_api_default_model(monkeypatch):
++    adapter, captured, _calls = _disposable_adapter(
++        monkeypatch, routes={"chat": {"model": "routed-model"}})
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "deepseek")
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "deepseek-flash")
++    adapter._create_agent(session_id="api-chat", route=adapter._resolve_route("chat"))
++    assert captured[0]["model"] == "routed-model"
++    assert captured[0]["provider"] == "deepseek"
++
++
++def test_api_default_requires_provider(monkeypatch):
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "interactive")
++    monkeypatch.delenv("API_SERVER_INFERENCE_PROVIDER", raising=False)
++    with pytest.raises(_ProviderAuthResolutionError, match="resolvable API provider"):
++        okengine_api_inference_default({}, "bulk")
++
++
++def test_api_default_rejects_malformed_resolution(monkeypatch):
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "interactive")
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "custom")
++    monkeypatch.setitem(sys.modules, "gateway.run", SimpleNamespace(_runtime_agent_kwargs=lambda row: row))
++    monkeypatch.setattr(
++        "hermes_cli.runtime_provider.resolve_runtime_provider",
++        create_autospec(resolve_runtime_provider, return_value={"provider": ""}),
++    )
++    with pytest.raises(_ProviderAuthResolutionError, match="no usable runtime"):
++        okengine_api_inference_default({}, "bulk")
++
++
++def test_api_default_rejects_unexpected_requested_route(monkeypatch):
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "interactive")
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "deepseek")
++    monkeypatch.setitem(sys.modules, "gateway.run", SimpleNamespace(_runtime_agent_kwargs=lambda row: row))
++    monkeypatch.setattr("hermes_cli.runtime_provider.is_routable_provider", lambda _name: True)
++    monkeypatch.setattr(
++        "hermes_cli.runtime_provider.resolve_runtime_provider",
++        create_autospec(resolve_runtime_provider, return_value={
++            "provider": "deepseek", "requested_provider": "other", "capabilities": None,
++        }),
++    )
++    with pytest.raises(_ProviderAuthResolutionError, match="unexpected route"):
++        okengine_api_inference_default({}, "bulk")
++
++
++def test_api_default_backfills_requested_provider(monkeypatch):
++    monkeypatch.setenv("API_SERVER_INFERENCE_MODEL", "interactive")
++    monkeypatch.setenv("API_SERVER_INFERENCE_PROVIDER", "deepseek")
++    monkeypatch.setitem(sys.modules, "gateway.run", SimpleNamespace(
++        _runtime_agent_kwargs=lambda row: {"provider": row["provider"]}))
++    monkeypatch.setattr("hermes_cli.runtime_provider.is_routable_provider", lambda _name: True)
++    monkeypatch.setattr(
++        "hermes_cli.runtime_provider.resolve_runtime_provider",
++        create_autospec(resolve_runtime_provider, return_value={
++            "provider": "deepseek", "capabilities": {"vision": True, 1: True, "bad": "yes"},
++        }),
++    )
++    runtime = {}
++    assert okengine_api_inference_default(runtime, "bulk") == "interactive"
++    assert runtime == {
++        "provider": "deepseek", "requested_provider": "deepseek",
++        "capabilities": {"vision": True},
++    }

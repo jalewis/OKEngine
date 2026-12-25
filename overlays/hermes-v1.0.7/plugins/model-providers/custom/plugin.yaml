@@ -1,0 +1,5 @@
+name: custom-provider
+kind: model-provider
+version: 1.2.0
+description: Custom OpenAI-compatible endpoint with OKEngine endpoint-scoped local sampling and Ollama request policy (Hermes v1.0.7)
+author: OKEngine

@@ -1,0 +1,16 @@
+{
+  "_comment": "Vendored third-party files. Each is the unmodified file from the named npm tarball; the charts-js CI lane checks each sha256 with okengine-charts/verify-vendor.js.",
+  "files": {
+    "vendor/echarts.min.js": {
+      "package": "echarts",
+      "version": "5.6.0",
+      "license": "Apache-2.0",
+      "repository": "https://github.com/apache/echarts",
+      "tarball": "https://registry.npmjs.org/echarts/-/echarts-5.6.0.tgz",
+      "tarball_integrity": "sha512-oTbVTsXfKuEhxftHqL5xprgLoc0k7uScAwtryCgWF6hPYFLRwOUHiFmHGCBKP5NPFNkDVopOieyUqYGH8Fa3kA==",
+      "path_in_tarball": "package/dist/echarts.min.js",
+      "sha256": "bf4a223524e40b77c304bec67e1222cf551f14880cf42c69dc046558e11c07b1",
+      "why": "Official prebuilt full bundle. The smaller echarts.common.min.js lacks the label-layout feature: overlapping labels (labelLayout hideOverlap/moveOverlap) are all drawn on top of each other, measured 2026-12-17 on the live 75-node Wardley map (85 text elements vs 19). No bundler or lockfile needed."
+    }
+  }
+}

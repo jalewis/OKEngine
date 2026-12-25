@@ -1,0 +1,101 @@
+diff --git a/tests/agent/subagents/test_okengine_delegate_native_retirement.py b/tests/agent/subagents/test_okengine_delegate_native_retirement.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..32a57363e75052182691a8a19479d5dc890b2bbd
+--- /dev/null
++++ b/tests/agent/subagents/test_okengine_delegate_native_retirement.py
+@@ -0,0 +1,95 @@
++"""OKEngine 05: the native delegate close path must durably end child sessions.
++
++A delegated child owns a dedicated store handle (``_owns_session_db``). Both close paths,
++the normal ``_close_child`` and the deferred close after a timeout, must end the child's
++session row with ``end_reason="agent_close"`` through the real ``AIAgent.close()``.
++"""
++
++from concurrent.futures import Future
++
++from hermes_state import SessionDB
++from run_agent import AIAgent
++from agent.subagents import config as delegate_config
++from agent.subagents import spawn as delegate
++from agent.subagents.child_run import _close_child, _defer_close_after_timeout
++
++
++def _spawn(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    # spawn.py reads delegation config through its owner module (agent.subagents.config).
++    monkeypatch.setattr(delegate_config, "_load_config", lambda: {})
++    db_path = tmp_path / "state.db"
++    parent_db = SessionDB(db_path=db_path)
++    # 1.0 reserves the child's row at build time with a parent_session_id foreign key,
++    # so the parent's row must exist first.
++    parent_db.create_session("parent-native-retirement", "cli")
++    parent = AIAgent(
++        session_id="parent-native-retirement",
++        session_db=parent_db,
++        api_key="fixture-key",
++        base_url="https://openrouter.ai/api/v1",
++        provider="openrouter",
++        api_mode="chat_completions",
++        model="anthropic/claude-sonnet-4.6",
++        platform="cli",
++        quiet_mode=True,
++        skip_context_files=True,
++        skip_memory=True,
++        save_trajectories=False,
++        enabled_toolsets=["file"],
++    )
++    child = delegate._build_child_agent(
++        task_index=0,
++        goal="fixture goal",
++        context=None,
++        toolsets=["file"],
++        model=None,
++        max_iterations=1,
++        task_count=1,
++        parent_agent=parent,
++    )
++    # The child's row is reserved natively by _build_child_agent (_reserve_child_transcript).
++    return db_path, parent_db, parent, child
++
++
++def _row(db_path, sid):
++    reader = SessionDB(db_path=db_path)
++    try:
++        return reader.get_session(sid)
++    finally:
++        reader.close()
++
++
++def test_normal_delegate_close_ends_owned_child_row(tmp_path, monkeypatch):
++    db_path, parent_db, parent, child = _spawn(tmp_path, monkeypatch)
++    sid = child.session_id
++    try:
++        assert child._session_db is not parent_db
++        assert child._owns_session_db is True
++        assert _row(db_path, sid) is not None, "the child's row was not reserved at build time"
++        assert _row(db_path, sid)["ended_at"] is None
++        _close_child(child, "fixture normal child close")
++        row = _row(db_path, sid)
++        assert row["ended_at"] is not None, "normal delegate close left the child session open"
++        assert row["end_reason"] == "agent_close"
++    finally:
++        child.close()
++        parent.close()
++        parent_db.close()
++
++
++def test_deferred_delegate_close_waits_for_worker_then_ends_row(tmp_path, monkeypatch):
++    db_path, parent_db, parent, child = _spawn(tmp_path, monkeypatch)
++    sid = child.session_id
++    try:
++        future = Future()
++        _defer_close_after_timeout(child, future)
++        assert _row(db_path, sid)["ended_at"] is None, "timeout closed a live worker's row too early"
++        future.set_result(None)
++        row = _row(db_path, sid)
++        assert row["ended_at"] is not None, "completed timeout worker left its child session open"
++        assert row["end_reason"] == "agent_close"
++    finally:
++        child.close()
++        parent.close()
++        parent_db.close()

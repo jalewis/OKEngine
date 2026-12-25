@@ -1,0 +1,215 @@
+diff --git a/tools/file_operations.py b/tools/file_operations.py
+index 78bdd8d..b09a515 100644
+--- a/tools/file_operations.py
++++ b/tools/file_operations.py
+@@ -73,6 +73,136 @@ def _strip_terminal_fence_leaks(text: str) -> str:
+     return "".join(cleaned_lines)
+ 
+ 
++# ── Read-echo corruption guard ───────
++# A weak model sometimes echoes the gateway's line-numbered Read display back
++# into a write — "     12|content" (cat -n) or a "|---"/"|key:" pipe-prefixed
++# frontmatter (the display's column separator). That silently corrupts files
++# (a real corruption mode this guards against). Reject such writes so the model
++# rewrites clean content (the repair_broken_frontmatter cron is the safety net).
++_READ_ECHO_CATN_RE = re.compile(r"^\s*\d+\|")
++_READ_ECHO_PIPE_FM_RE = re.compile(r"^﻿?\|+(?:---|[A-Za-z_][\w-]*:)")
++
++
++def _detect_read_echo_corruption(content: str) -> Optional[str]:
++    """Return a rejection reason if ``content`` looks like Read-tool output
++    echoed back into a write (line-number or pipe-separator prefixes), else
++    None. Table-safe: a markdown body table (``| col |``) matches neither
++    pattern (cat-n needs ``<digits>|``; the pipe check needs ``|---`` or
++    ``|key:`` with no space, which a ``| col |`` row never has)."""
++    if not content:
++        return None
++    lines = content.split("\n")
++    catn = sum(1 for ln in lines[:80] if _READ_ECHO_CATN_RE.match(ln))
++    if catn >= 2:
++        return (f"content has {catn} lines prefixed with line numbers like '12|' — "
++                "that is Read-tool output echoed back into the write. Re-write the "
++                "file's ACTUAL content without the 'NN|' line-number prefixes.")
++    if lines and _READ_ECHO_PIPE_FM_RE.match(lines[0]):
++        return ("content opens with a pipe-prefixed frontmatter fence/key ('|---' or "
++                "'|type:') — the Read display's '|' column separator was echoed into "
++                "the write. Re-write clean frontmatter with no leading '|'.")
++    return None
++
++
++def _schema_reject(path: str, content: str) -> Optional[str]:
++    """OKF/domain schema gate (reads the vault's schema.yaml via tools.schema_validator).
++    Lazy-imported and fail-open: a validator/schema problem must never block a write —
++    only an actual conformance violation returns a reason."""
++    try:
++        from tools.schema_validator import schema_reject_reason
++        return schema_reject_reason(path, content)
++    except Exception:
++        return None
++
++
++_RESERVED_VAULT_FILES = {"log.md", "index.md", "agents.md", "hot.md", "readme.md",
++                         "health.md", "bundle.md"}
++
++
++def _reserved_file_reject(path: str) -> Optional[str]:
++    """The file tool must not be a weaker second write path around the enforced okengine-write MCP: a
++    cron agent carries BOTH, so this mirrors the write path's structural refusals for `.md` writes UNDER
++    the vault (WIKI_PATH) — non-vault file ops (logs, `_`-prefixed scripts) stay writable; fail-open on
++    any uncertainty (never block a legit write). Three refusals, matching write_server (invariant-audit
++    M12 + re-verify):
++      1. engine-managed reserved files (HOT/log/INDEX*/health/bundle/`_`/`.` — schema-EXEMPT, so
++         _schema_reject misses them);
++      2. PACK-declared `reserved_files` (else declaring a file reserved makes it MORE writable here);
++      3. a page whose current frontmatter is `status: tombstoned` (never resurrect — M18); a tombstoned
++         NORMAL page keeps its content slug, so a basename check alone cannot catch it."""
++    import os
++    if not path.lower().endswith(".md"):
++        return None
++    wiki = os.environ.get("WIKI_PATH")
++    if not wiki:
++        return None
++    try:
++        ap = os.path.realpath(path)
++        roots = [os.path.realpath(os.path.join(wiki, "wiki")), os.path.realpath(wiki)]
++        if not any(ap == r or ap.startswith(r + os.sep) for r in roots):
++            return None
++    except Exception:
++        return None
++    # basename from the RESOLVED target, not the raw path — a symlink 'innocent.md' -> 'HOT.md' must be
++    # judged by what it actually writes (re-verify).
++    base = os.path.basename(ap)
++    n = base.lower()
++    if n in _RESERVED_VAULT_FILES or n.startswith("index-") or base.startswith(("_", ".")):
++        return (f"'{path}' is an engine-managed structural/reserved vault file — not agent-writable "
++                "via the file tool. Curate the vault through the okengine-write MCP path (or hand-edit "
++                "out of band if a human change is truly intended).")
++    try:
++        from tools.schema_validator import reserved_files_for
++        if n in reserved_files_for(ap):
++            return (f"'{path}' is a pack-reserved file (schema reserved_files) — not agent-writable "
++                    "via the file tool.")
++    except Exception:
++        pass
++    try:
++        if os.path.isfile(ap):
++            import re as _re
++            with open(ap, "r", encoding="utf-8", errors="replace") as _fh:
++                _head = _fh.read(1000000)   # whole page: a heavily-cited entity's frontmatter can
++                                            # exceed 4KB, and _tombstone() preserves the full fm — a
++                                            # truncated read would miss the closing fence and fail open
++            _fm = _re.match(r"^\ufeff?---\r?\n(.*?)\r?\n---", _head, _re.DOTALL)
++            if _fm and _re.search(r"(?im)^status:\s*[\"']?tombstoned\b", _fm.group(1)):
++                return (f"'{path}' is tombstoned — not agent-writable via the file tool; write to its "
++                        "successor (superseded_by) or use the okengine-write tombstone tool.")
++    except Exception:
++        pass
++    return None
++
++
++def _creation_reject(path: str) -> Optional[str]:
++    """Refusal 4 (M12 family): the file tool must not CREATE a new `.md` page under the vault —
++    creation is the enforced okengine-write MCP's job (partition-aware canonical sharding +
++    schema validation). A file-tool create is how flat okengine#54 duplicates are born (okcti
++    2026-07-13: a cron agent wrote concepts/<slug>.md flat beside the canonical
++    concepts/d/<slug>.md). Editing an EXISTING page stays allowed — the repair lanes patch
++    broken frontmatter in place, which the validating write path would refuse. Fail-open on
++    any uncertainty, mirroring _reserved_file_reject."""
++    import os
++    if not path.lower().endswith(".md"):
++        return None
++    wiki = os.environ.get("WIKI_PATH")
++    if not wiki:
++        return None
++    try:
++        ap = os.path.realpath(path)
++        roots = [os.path.realpath(os.path.join(wiki, "wiki")), os.path.realpath(wiki)]
++        if not any(ap == r or ap.startswith(r + os.sep) for r in roots):
++            return None
++        if not os.path.exists(ap):
++            return (f"'{path}' does not exist — creating a NEW vault page via the file tool is "
++                    "disabled: it bypasses partition sharding and schema validation and duplicates "
++                    "pages (okengine#54). Create the page through the okengine-write MCP "
++                    "(create_entity); the file tool may only edit pages that already exist.")
++    except Exception:
++        return None
++    return None
++
++
+ def _detect_line_ending(sample: str) -> Optional[str]:
+     """Return the dominant line ending in ``sample`` or None if undetermined.
+ 
+@@ -1251,6 +1381,9 @@ class ShellFileOperations(FileOperations):
+         path = self._expand_path(path)
+         if _is_write_denied(path):
+             return WriteResult(error=f"Delete denied: {path} is a protected path")
++        _rf = _reserved_file_reject(path)   # M12: don't let the file tool hard-delete an engine/pack-
++        if _rf:                             # reserved or tombstoned vault file (the MCP path never deletes)
++            return WriteResult(error=f"Delete denied: {_rf}")
+ 
+         # We can't shell out to ``rm`` here — it doesn't exist on Windows
+         # ``cmd.exe`` or PowerShell, so this code path is what's left when
+@@ -1297,6 +1430,16 @@ class ShellFileOperations(FileOperations):
+         for p in (src, dst):
+             if _is_write_denied(p):
+                 return WriteResult(error=f"Move denied: {p} is a protected path")
++        import os as _os                             # M12: a Move must not resurrect a tombstoned page or
++        _eff_dst = (_os.path.join(dst, _os.path.basename(src))   # land on/remove an engine/pack-reserved
++                    if _os.path.isdir(dst) else dst)             # vault file. `mv src DIR` lands at
++        for p in (src, _eff_dst):                    # DIR/basename(src) — guard the EFFECTIVE dest, not
++            _rf = _reserved_file_reject(p)           # the bare dir (which isn't .md and would slip it).
++            if _rf:
++                return WriteResult(error=f"Move denied: {_rf}")
++        _cr = _creation_reject(_eff_dst)             # a Move that lands a NEW page in the vault is the
++        if _cr:                                      # same create-bypass as write() — refuse (okengine#54)
++            return WriteResult(error=f"Move denied: {_cr}")
+         result = self._exec(
+             f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}"
+         )
+@@ -1337,6 +1480,28 @@ class ShellFileOperations(FileOperations):
+         if _is_write_denied(path):
+             return WriteResult(error=f"Write denied: '{path}' is a protected system/credential file.")
+ 
++        # Block Read-echo corruption (line-number / pipe-separator prefixes).
++        _echo = _detect_read_echo_corruption(content)
++        if _echo:
++            return WriteResult(error=f"Write rejected: {_echo}")
++
++        # Block schema-non-conformant writes (OKF base + domain schema.yaml).
++        _sr = _schema_reject(path, content)
++        if _sr:
++            return WriteResult(error=f"Write rejected (schema): {_sr}")
++
++        # Block a file-tool bypass of the enforced okengine-write MCP path for engine-managed
++        # structural vault files (HOT/log/INDEX/health/… — schema-exempt, so _schema_reject misses them).
++        _rf = _reserved_file_reject(path)
++        if _rf:
++            return WriteResult(error=f"Write rejected: {_rf}")
++
++        # Refusal 4: a brand-new vault page must be born through okengine-write (sharding +
++        # schema); the file tool only edits pages that already exist (okengine#54).
++        _cr = _creation_reject(path)
++        if _cr:
++            return WriteResult(error=f"Write rejected: {_cr}")
++
+         # Capture pre-write content.  Two consumers want it:
+         #
+         #   1. The lint-delta layer (for in-process linters like ast.parse
+@@ -1483,6 +1648,17 @@ class ShellFileOperations(FileOperations):
+         if _is_write_denied(path):
+             return PatchResult(error=f"Write denied: '{path}' is a protected system/credential file.")
+ 
++        # Block Read-echo corruption in the replacement text.
++        _echo = _detect_read_echo_corruption(new_string)
++        if _echo:
++            return PatchResult(error=f"Patch rejected: {_echo}")
++
++        # A str-replace edit of an engine-managed structural vault file is the same bypass as a full
++        # write — refuse it too (invariant-audit M12).
++        _rf = _reserved_file_reject(path)
++        if _rf:
++            return PatchResult(error=f"Patch rejected: {_rf}")
++
+         # Read current content
+         read_cmd = f"cat {self._escape_shell_arg(path)} 2>/dev/null"
+         read_result = self._exec(read_cmd)

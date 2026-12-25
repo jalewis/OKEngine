@@ -1,0 +1,7 @@
+name: web-rotate
+version: 1.0.0
+description: "Opt-in round-robin web search across the available keyed backends (web.backend or web.search_backend: rotate); extraction stays on the first extract-capable backend. OKEngine Hermes v1.0.7 overlay."
+author: OKEngine
+kind: backend
+provides_web_providers:
+  - rotate

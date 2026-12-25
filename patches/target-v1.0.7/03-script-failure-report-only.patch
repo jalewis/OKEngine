@@ -1,0 +1,269 @@
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index f6ecd6094851be17ba3bbeb5e8c8655ce66bfea9..19e217ec4b4a662e3281b11a47d66c0144e1521b 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -2096,6 +2096,12 @@ def _run_doc_header(job: dict, title: str, job_id: str, prompt: str, *, prompt_s
+ 
+ _RunResult = tuple[bool, str, str, Optional[str]]
+ 
++# OKEngine carried patch 03: ``run_job`` installs a per-fire list here; ``_prepare_job_prompt`` appends
++# to it when the data-collection script failed, and the agent is then built report-only (no tools).
++# A sink, not a fourth return value, so the (early, prompt) contract and its stubs stay unchanged.
++_OKENGINE_SCRIPT_FAILED: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
++    "okengine_cron_script_failed", default=None)
++
+ 
+ def _prepare_job_prompt(
+     job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], cancel_event,
+@@ -2145,6 +2151,13 @@ def _prepare_job_prompt(
+             cancel_event=cancel_event,
+         )
+         _ran_ok, _script_output = prerun_script
++        if not _ran_ok:
++            logger.warning(
++                "Job '%s' (ID: %s): data-collection script failed; report-only agent has no tools",
++                job_name, job_id)
++            _failed_sink = _OKENGINE_SCRIPT_FAILED.get()
++            if _failed_sink is not None:
++                _failed_sink.append(True)
+         if _ran_ok and not _parse_wake_gate(_script_output):
+             logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
+             note_cron_skipped(job)
+@@ -2345,7 +2358,8 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
+     return setup
+ 
+ 
+-def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db, persistence=None):
++def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db, persistence=None,
++                          report_only: bool = False):
+     runtime = setup.runtime
+     pr = _cfg.get("provider_routing") or {}
+     return AIAgent(
+@@ -2368,7 +2382,9 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
+         providers_order=pr.get("order"),
+         provider_sort=pr.get("sort"),
+         openrouter_min_coding_score=(_cfg.get("openrouter") or {}).get("min_coding_score"),
+-        enabled_toolsets=_resolve_cron_enabled_toolsets(job, _cfg),
++        # OKEngine 03: a failed collection script is already quoted in the prompt. The agent only
++        # reports it; an explicit empty allowlist denies *all* tools, MCP writers included.
++        enabled_toolsets=[] if report_only else _resolve_cron_enabled_toolsets(job, _cfg),
+         disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg),
+         quiet_mode=True,
+         # Project context files only with a configured workdir; SOUL.md always.
+@@ -2445,7 +2461,12 @@ def run_job(
+     result, _worker_state = {}, {}  # result outlives the try: a turn failed after it returned keeps its usage
+     scope = None
+     try:
+-        early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
++        _script_failed: list = []
++        _script_failed_token = _OKENGINE_SCRIPT_FAILED.set(_script_failed)
++        try:
++            early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
++        finally:
++            _OKENGINE_SCRIPT_FAILED.reset(_script_failed_token)
+         if early is not None:
+             return early
+         prompt_text = prompt or ""
+@@ -2470,7 +2491,8 @@ def run_job(
+         # Open state.db only after every early-return gate has passed.
+         _session_db = _open_cron_session_db(job)
+         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
+-                                      session_db=_session_db, persistence=_session_db)
++                                      session_db=_session_db, persistence=_session_db,
++                                      report_only=bool(_script_failed))
+         _audit = _FireAudit(job, job_id, model)
+ 
+         result = _run_agent_with_watchdog(
+diff --git a/cron/scheduler_prompt.py b/cron/scheduler_prompt.py
+index 191eeac542e6c7f94141fe71c6dce2e066d2ad61..d01256fc707ea700aaed01bb96ecdce5a7462090 100644
+--- a/cron/scheduler_prompt.py
++++ b/cron/scheduler_prompt.py
+@@ -356,8 +356,10 @@ def _build_job_prompt(
+             # line (#156227).
+             logger.warning("Cron job '%s': pre-run script failed: %s", job.get("id"), script_output)
+             heading, intro, body = (
+-                "Script Error", "The data-collection script failed. Report this to the user; its "
+-                                "full output is in the Hermes log on this machine (`hermes logs errors`).",
++                "Script Error", "The data-collection script failed. Report this error to the user as "
++                                "your final response. Do NOT investigate, fix, modify, or delete any "
++                                "files; only report the error text below. Its full output is in the "
++                                "Hermes log on this machine (`hermes logs errors`).",
+                 script_failure_summary(script_output))
+         prompt = _prepend_context_block(prompt, heading, intro, body)
+         has_injected_data = True
+diff --git a/tests/cron/okengine_cron_harness.py b/tests/cron/okengine_cron_harness.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f205605fbdbc906aecff730b8604e365e076c6bb
+--- /dev/null
++++ b/tests/cron/okengine_cron_harness.py
+@@ -0,0 +1,66 @@
++"""Shared harness for the OKEngine carried-patch cron tests (okengine#1164).
++
++Runs the real ``run_job`` body in this process (``run_in_process=True``, the cron-plus route) with
++only the model, the provider resolution and the gateway stubbed. The agent class is a fixture: it
++records its constructor kwargs and runs a caller-supplied turn.
++"""
++from typing import Callable, Optional
++
++import cron.scheduler as scheduler
++import cron.scheduler_authority as authority
++
++
++class RecordingAgent:
++    """Stands in for AIAgent. ``turn(agent, prompt)`` plays the conversation."""
++    built: list = []
++    turn: Optional[Callable] = None
++
++    def __init__(self, *args, **kwargs):
++        self.kwargs = kwargs
++        self.session_id = kwargs.get("session_id")
++        self.prompts: list = []
++        RecordingAgent.built.append(self)
++
++    def run_conversation(self, prompt, *, task_id=None):
++        self.prompts.append(prompt)
++        if RecordingAgent.turn is not None:
++            RecordingAgent.turn(self, prompt)
++        return {"completed": True, "failed": False, "final_response": "lane done",
++                "turn_exit_reason": "", "messages": []}
++
++    def close(self):
++        pass
++
++
++def install(monkeypatch, tmp_path, *, turn=None, discover=None, config=None):
++    """Stub everything outside the run_job body. Returns the RecordingAgent class."""
++    def refuse(*args, **kwargs):
++        raise AssertionError("run_in_process must not submit the job to the gateway")
++
++    RecordingAgent.built = []
++    RecordingAgent.turn = turn
++    monkeypatch.setattr(authority, "run_canonical_job", refuse)
++    monkeypatch.setattr("run_agent.AIAgent", RecordingAgent)
++    monkeypatch.setattr("hermes_constants.resolve_reasoning_config", lambda *a, **k: None)
++    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", lambda **k: {
++        "api_key": "unused-placeholder", "base_url": None, "provider": "test-provider",
++        "api_mode": None, "command": None, "args": None})
++    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools",
++                        discover if discover is not None else (lambda allowed_mcp_names=None: []))
++    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
++    monkeypatch.setattr(scheduler, "get_fallback_chain", lambda _cfg: [])
++    monkeypatch.setattr(scheduler, "_guard_job_credential_exfil", lambda _job: None)
++    if config is not None:
++        real_load = scheduler._load_cron_job_config
++
++        def load(job, job_id, job_name):
++            jc = real_load(job, job_id, job_name)
++            jc.cfg.update(config)
++            return jc
++
++        monkeypatch.setattr(scheduler, "_load_cron_job_config", load)
++    return RecordingAgent
++
++
++def run(job):
++    return scheduler.run_job(job, run_in_process=True)
+diff --git a/tests/cron/test_okengine_script_failure_report_only.py b/tests/cron/test_okengine_script_failure_report_only.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5eed11a6daefa121d7d5f78ba796825936996ca0
+--- /dev/null
++++ b/tests/cron/test_okengine_script_failure_report_only.py
+@@ -0,0 +1,98 @@
++"""OKEngine carried patch 03: a failed collection script may be reported, never repaired with tools.
++
++A cron job whose data-collection script fails still wakes an agent (to report the failure). That agent
++gets an explicit empty toolset, so it cannot investigate, edit or delete anything, whatever the job
++requested.
++"""
++import pytest
++
++import cron.scheduler as scheduler
++from tests.cron import okengine_cron_harness as harness
++
++MUTATING = ["terminal", "file", "code_execution"]
++RAW_STDERR = "Traceback: collect.py --token=fixture-secret-value failed"
++
++
++def _script_job(**extra):
++    return {"id": "report-script", "name": "Report script", "prompt": "Report the collection result",
++            "script": "disposable-script.sh", "model": "fixture-model",
++            "enabled_toolsets": list(MUTATING), "schedule_display": "manual", **extra}
++
++
++@pytest.fixture
++def script_result(monkeypatch):
++    outcome = {}
++    monkeypatch.setattr(scheduler, "_run_job_script_with_claim_heartbeat",
++                        lambda *a, **k: outcome["value"])
++    return outcome
++
++
++def test_failed_script_report_agent_has_no_tools(monkeypatch, tmp_path, script_result):
++    agent_cls = harness.install(monkeypatch, tmp_path)
++    script_result["value"] = (False, RAW_STDERR)
++    success, _doc, final, error = harness.run(_script_job())
++    assert (success, final, error) == (True, "lane done", None)
++    (agent,) = agent_cls.built
++    assert agent.kwargs["enabled_toolsets"] == [], (
++        "failed-script reporting must have zero tools even when the job requested mutating ones")
++    prompt = agent.prompts[0]
++    assert "Do NOT investigate, fix, modify, or delete any files" in prompt
++    assert "fixture-secret-value" not in prompt, "upstream's stderr redaction (#156227) must be kept"
++
++
++def test_successful_script_retains_requested_toolsets(monkeypatch, tmp_path, script_result):
++    agent_cls = harness.install(monkeypatch, tmp_path)
++    script_result["value"] = (True, "data ready")
++    harness.run(_script_job())
++    (agent,) = agent_cls.built
++    assert agent.kwargs["enabled_toolsets"] == MUTATING
++
++
++def test_report_only_does_not_leak_into_the_next_fire(monkeypatch, tmp_path, script_result):
++    agent_cls = harness.install(monkeypatch, tmp_path)
++    script_result["value"] = (False, RAW_STDERR)
++    harness.run(_script_job())
++    script_result["value"] = (True, "data ready")
++    harness.run(_script_job())
++    assert [a.kwargs["enabled_toolsets"] for a in agent_cls.built] == [[], MUTATING]
++    assert scheduler._OKENGINE_SCRIPT_FAILED.get() is None, "the per-fire sink must be reset"
++
++
++def test_job_without_script_is_not_report_only(monkeypatch, tmp_path):
++    agent_cls = harness.install(monkeypatch, tmp_path)
++    job = _script_job()
++    del job["script"]
++    harness.run(job)
++    (agent,) = agent_cls.built
++    assert agent.kwargs["enabled_toolsets"] == MUTATING
++
++
++def test_an_empty_allowlist_builds_a_real_agent_with_zero_tools(monkeypatch, tmp_path):
++    """The report-only contract depends on AIAgent reading [] as 'no tools at all', including the
++    agent-loop inline tools (memory, todo) and the Tool Search bridge."""
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    from run_agent import AIAgent
++
++    agent = AIAgent(model="fixture-model", api_key="unused-placeholder", base_url="http://127.0.0.1:9/v1",
++                    provider="custom", enabled_toolsets=[], quiet_mode=True, skip_context_files=True,
++                    skip_memory=False, platform="cron", session_id="report-only-probe")
++    try:
++        assert not agent.valid_tool_names
++        assert not agent.tools
++    finally:
++        agent.close()
++
++
++def test_prompt_preparation_outside_a_fire_reports_the_failure_without_a_sink(
++        monkeypatch, tmp_path, script_result):
++    """``_prepare_job_prompt`` called with no ``run_job`` fire around it (no per-fire sink) still
++    builds the failure report prompt: the missing sink is not an error and none is created."""
++    harness.install(monkeypatch, tmp_path)
++    script_result["value"] = (False, RAW_STDERR)
++    assert scheduler._OKENGINE_SCRIPT_FAILED.get() is None
++    early, prompt = scheduler._prepare_job_prompt(
++        _script_job(), "report-script", "Report script", None, None)
++    assert early is None
++    assert "Do NOT investigate, fix, modify, or delete any files" in prompt
++    assert "fixture-secret-value" not in prompt
++    assert scheduler._OKENGINE_SCRIPT_FAILED.get() is None, "no sink may appear outside a fire"

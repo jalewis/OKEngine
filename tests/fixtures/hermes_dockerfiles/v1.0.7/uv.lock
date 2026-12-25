@@ -1,0 +1,23 @@
+# Trimmed fixture of Hermes v1.0.7 (364f6582025d4c9c85690e1030924699f175b02d) uv.lock: the
+# name/version lines build-engine-image.sh reads, for the packages it floors. Regenerate from the
+# pinned tag on a Hermes bump.
+
+[[package]]
+name = "anyio"
+version = "4.15.1"
+
+[[package]]
+name = "brotlicffi"
+version = "1.2.1.0"
+
+[[package]]
+name = "certifi"
+version = "2026.10.19"
+
+[[package]]
+name = "croniter"
+version = "6.2.4"
+
+[[package]]
+name = "pyyaml"
+version = "6.0.3"

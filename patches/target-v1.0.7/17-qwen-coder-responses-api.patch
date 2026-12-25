@@ -1,0 +1,208 @@
+diff --git a/agent/agent_init.py b/agent/agent_init.py
+index 34b69fa81d27ce8f0a75c057e3caca1eb2f120ee..bf89b827abffeeaea4512d97a6e442c0e3c5f72b 100644
+--- a/agent/agent_init.py
++++ b/agent/agent_init.py
+@@ -282,7 +282,12 @@ def _resolve_api_mode(agent, api_mode, provider_name, base_url):
+     from hermes_cli.providers import is_actual_route
+     from agent.transports import registered_api_modes
+     host, url = agent._base_url_hostname, agent._base_url_lower
+-    if is_actual_route(agent.provider, base_url):
++    # okengine 17: custom Qwen Coder stays on Responses even when an endpoint profile explicitly
++    # asks for Chat Completions; do not migrate its live wire route here.
++    if (agent.provider == "custom"
++            and agent._provider_model_requires_responses_api(agent.model, provider=agent.provider)):
++        agent.api_mode = "codex_responses"
++    elif is_actual_route(agent.provider, base_url):
+         agent.api_mode = "chat_completions"
+     elif api_mode in _EXPLICIT_API_MODES or (api_mode and api_mode in registered_api_modes()):
+         # A provider plugin's own dialect (``register_transport(api_mode, cls)``) is as explicit
+diff --git a/agent/codex_responses_adapter.py b/agent/codex_responses_adapter.py
+index a1436a5601b363b35c3eb285e037fd1e42289b78..e365b3241d8bb2af55b844068b8e1509f7c71cad 100644
+--- a/agent/codex_responses_adapter.py
++++ b/agent/codex_responses_adapter.py
+@@ -1165,9 +1165,10 @@ def _preflight_message(item: dict[str, Any], idx: int, ctx: _PreflightCtx) -> di
+ 
+ 
+ def _preflight_role_message(item: dict[str, Any], idx: int, ctx: _PreflightCtx) -> dict[str, Any]:
+-    """``user``/``assistant``/``developer`` role message, typed or untyped; string content or Responses parts."""
++    """``user``/``assistant``/``developer``/``system`` role message, typed or untyped; string content or
++    Responses parts. okengine 17: ``system`` is a legal Responses input role (``input_text``)."""
+     role = item.get("role")
+-    if role not in {"user", "assistant", "developer"}:
++    if role not in {"user", "assistant", "developer", "system"}:
+         raise ValueError(
+             f"Codex Responses input[{idx}] has unsupported item shape (type={item.get('type')!r}, role={role!r})."
+         )
+diff --git a/run_agent.py b/run_agent.py
+index caf674a1243c1e20809b8bffdc093d9464797184..12b10dc422fb25df058227dab343b39e82a18ff1 100644
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -674,9 +674,14 @@ class AIAgent(
+         """Return True when this provider/model pair should use Responses API."""
+         from hermes_cli.providers import is_actual_route
+         normalized_provider = (provider or "").strip().lower()
++        # okengine 17: custom Qwen Coder gateways keep their Responses wire contract until canary
++        # evidence supports a transport change. Other custom models stay conservative, since a
++        # generic endpoint may not implement Responses.
++        if normalized_provider == "custom":
++            return model.lower().rsplit("/", 1)[-1].startswith(("qwen3-coder", "qwen-coder"))
+         # Nous serves GPT-5.x via chat completions (its /v1/responses returns 404); generic custom endpoints
+         # may relay GPT-5 without full Responses semantics — only direct OpenAI/xAI URLs auto-upgrade.
+-        if normalized_provider in ("nous", "custom") or is_actual_route(provider):
++        if normalized_provider == "nous" or is_actual_route(provider):
+             return False
+         # ACP facades expose the OpenAI-compatible chat.completions shape regardless of model
+         # family and have no ``responses`` attribute, so neither primary routing nor GPT-5
+diff --git a/tests/agent/test_codex_responses_adapter.py b/tests/agent/test_codex_responses_adapter.py
+index c0aac0b41d64d8b8b98704ac256f6a2bdeeccddf..0b973ecbbce0c609bcefcf448c809186926e3f41 100644
+--- a/tests/agent/test_codex_responses_adapter.py
++++ b/tests/agent/test_codex_responses_adapter.py
+@@ -1209,10 +1209,18 @@ def test_preflight_accepts_developer_role_and_omitted_instructions():
+             "store": False,
+         })
+ 
++    # okengine 17: ``system`` is a legal Responses input role; strict Qwen gateways get it typed.
++    with_system = _preflight_codex_api_kwargs({
++        "model": "gpt-6.2-sol",
++        "instructions": "stub",
++        "input": [{"role": "system", "content": "persona"}],
++        "store": False,
++    })
++    assert with_system["input"] == [{"type": "message", "role": "system", "content": "persona"}]
+     with pytest.raises(ValueError, match="unsupported item shape"):
+         _preflight_codex_api_kwargs({
+             "model": "gpt-6.2-sol",
+             "instructions": "stub",
+-            "input": [{"role": "system", "content": "bad"}],
++            "input": [{"role": "tool", "content": "bad"}],
+             "store": False,
+         })
+diff --git a/tests/agent/test_okengine_qwen_responses_transport.py b/tests/agent/test_okengine_qwen_responses_transport.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..43d525c28e0dfc07b56bfee20d25a7dfe1f333e3
+--- /dev/null
++++ b/tests/agent/test_okengine_qwen_responses_transport.py
+@@ -0,0 +1,123 @@
++"""okengine 17: OKEngine's custom Qwen Coder wire route remains Responses until canary."""
++
++from types import SimpleNamespace
++
++import pytest
++
++import run_agent
++from agent.agent_init import _resolve_api_mode
++from agent.codex_responses_adapter import (
++    _chat_messages_to_responses_input, _preflight_codex_input_items)
++
++
++def _routing_probe(model, provider, requested_mode):
++    """Exercise the real model rule and ordered resolver without network bootstrap."""
++    base_url = "http://127.0.0.1:18080/v1"
++    agent = SimpleNamespace(
++        model=model,
++        provider=provider,
++        _base_url_hostname="127.0.0.1",
++        _base_url_lower=base_url,
++        _provider_model_requires_responses_api=run_agent.AIAgent._provider_model_requires_responses_api,
++    )
++    _resolve_api_mode(agent, requested_mode, provider, base_url)
++    return agent
++
++
++@pytest.mark.parametrize("requested_mode", ["chat_completions", None])
++@pytest.mark.parametrize("model", ["qwen3-coder", "qwen3-coder:30b", "qwen-coder-32b", "vendor/qwen3-coder-next"])
++def test_custom_qwen_coder_forces_responses_despite_explicit_chat(model, requested_mode):
++    agent = _routing_probe(model, "custom", requested_mode)
++    assert agent.api_mode == "codex_responses", (
++        "custom Qwen Coder must preserve /v1/responses until canary, even with explicit Chat"
++    )
++
++
++@pytest.mark.parametrize("model,provider", [
++    ("qwen3-coder", "nous"),
++    ("other-custom-model", "custom"),
++    ("gpt-5.4", "custom"),
++    ("qwen3-30b", "custom"),
++])
++def test_non_custom_qwen_routes_respect_explicit_chat(model, provider):
++    agent = _routing_probe(model, provider, "chat_completions")
++    assert agent.api_mode == "chat_completions", (
++        "Qwen override must not change non-custom or non-Qwen endpoint profiles"
++    )
++
++
++@pytest.mark.parametrize("model,expected", [
++    ("qwen3-coder:30b", True), ("Vendor/Qwen-Coder-7B", True),
++    ("gpt-5.4", False), ("llama-3.3-70b", False),
++])
++def test_custom_requires_responses_only_for_qwen_coder(model, expected):
++    assert run_agent.AIAgent._provider_model_requires_responses_api(model, provider="custom") is expected
++
++
++@pytest.mark.parametrize("content,expected_content", [
++    ("be terse", [{"type": "input_text", "text": "be terse"}]),
++    ([{"type": "text", "text": "be terse"}], [{"type": "input_text", "text": "be terse"}]),
++])
++def test_system_role_item_preflights_to_typed_message(content, expected_content):
++    actual = _preflight_codex_input_items([{"role": "system", "content": content}])
++    assert len(actual) == 1
++    item = actual[0]
++    assert item["type"] == "message" and item["role"] == "system", item
++    expected = expected_content if isinstance(content, list) else "be terse"
++    assert item["content"] == expected, "a system item must reach a strict gateway typed, not be refused"
++
++
++def test_custom_qwen_user_history_preflights_to_typed_message():
++    actual = _preflight_codex_input_items([{"role": "user", "content": "question"}])
++    assert actual == [{"type": "message", "role": "user", "content": "question"}], (
++        "strict /v1/responses gateways reject untyped role-bearing history")
++
++
++def test_preflight_still_rejects_unknown_roles():
++    with pytest.raises(ValueError, match="unsupported item shape"):
++        _preflight_codex_input_items([{"role": "tool", "content": "bad"}])
++
++
++def test_builder_types_every_role_item_so_no_final_wire_preflight_is_carried():
++    """Upstream contract the narrowed port relies on: the chat->Responses converter (used by the main
++    loop and by the iteration-summary path, which skips preflight) emits ``type`` on every
++    role-bearing item, so the old final-wire re-preflight in ``_open_codex_stream`` is not carried."""
++    items = _chat_messages_to_responses_input([
++        {"role": "system", "content": "persona"},
++        {"role": "user", "content": "question"},
++        {"role": "assistant", "content": "", "tool_calls": [{
++            "id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
++        {"role": "tool", "tool_call_id": "call_1", "content": "result"},
++        {"role": "assistant", "content": "answer"},
++        {"role": "user", "content": [{"type": "text", "text": "more"}]},
++    ])
++    role_items = [item for item in items if "role" in item]
++    assert role_items, items
++    assert all(item.get("type") == "message" for item in role_items), items
++    assert all(item.get("type") for item in items), items
++
++
++@pytest.mark.parametrize("model,api_mode,expected", [
++    ("qwen3-coder:30b", "chat_completions", "codex_responses"),
++    ("qwen3-coder:30b", None, "codex_responses"),
++    ("local-general-model", "chat_completions", "chat_completions"),
++])
++def test_real_agent_construction_keeps_custom_qwen_on_responses(monkeypatch, tmp_path, model, api_mode, expected):
++    from unittest.mock import patch
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    with (
++        patch("hermes_cli.config.load_config_readonly", autospec=True, return_value={}),
++        patch("model_tools.get_tool_definitions", autospec=True, return_value=[]),
++        patch("model_tools.check_toolset_requirements", autospec=True, return_value={}),
++        patch("agent.process_bootstrap.OpenAI", autospec=True),
++    ):
++        agent = run_agent.AIAgent(
++            api_key="fixture-key", base_url="http://127.0.0.1:18080/v1", provider="custom",
++            model=model, api_mode=api_mode, max_iterations=1, quiet_mode=True,
++            skip_context_files=True, skip_memory=True,
++        )
++    try:
++        assert agent.api_mode == expected
++    finally:
++        agent.close()

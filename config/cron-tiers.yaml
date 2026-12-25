@@ -1,0 +1,130 @@
+# Cron tier classification — engine vs domain split for the deployable framework.
+#
+# Draws the framework boundary over the cron-plus fleet. Three tiers:
+#
+#   engine          Domain-agnostic KB machinery. Ships UNCHANGED with the engine
+#                   and runs on any OKF vault: conformance, repair, index/health,
+#                   re-shelve/re-shard, source hygiene. Zero domain knowledge.
+#
+#   engine-template Generic mechanism (the wake-gate / selector SCRIPT) ships with
+#                   the engine, but the agent PROMPT (and any classifier seed) is
+#                   domain-specific and comes from the domain pack. The ingest
+#                   selectors and the enrich/backfill drains live here: reusable
+#                   plumbing, domain-filled.
+#
+#   domain          Domain content production: ingest feeds, the delivered
+#                   digests/briefs, event modeling, calibration/backtests, and any
+#                   domain-specific analytics. Part of the domain pack, not the
+#                   engine. (The generic prediction lifecycle — candidate-watch /
+#                   grade / regrade over a `prediction` type — is engine-template.)
+#
+# This is the M3 input: the engine repo ships `engine` + `engine-template` scripts;
+# the domain pack supplies every `domain` job plus the prompts for `engine-template`.
+# Borderline calls are noted inline — override freely.
+version: 1
+
+engine:
+  # --- structure / placement (fully config-driven, read from schema.yaml) ---
+  - reshelve
+  - reshard-oversized
+  - source-normalize             # repairs refs a reshard stranded + lifts body-only citations;
+                                 # runs AFTER reshard-oversized, since repairing pointers before
+                                 # the move that strands them is backwards (okengine#563)
+  - build-index-tree
+  - backlinks-refresh            # no_agent precompute of wiki/.backlinks.json for the UIs (okengine#168)
+  - dedup-same-url               # no_agent, weekly DRY-RUN report; --apply by an operator merges live sources holding one URL
+                                 # through the write path; dry-run by default (okengine#886)
+  - raw-compile                  # no_agent: compiles STRUCTURED raw captures to sources through the
+                                 # write path; raw-backfill's model keeps the rest (okengine#862)
+  - entity-link                  # no_agent: appends sources naming an EXISTING entity to its
+                                 # `sources:` through the write path; never creates (okengine#888)
+  - id-index-refresh             # no_agent precompute of the id->path index so the MCP write path loads it (not a 64k-page live scan)
+  - index-rebuild-daily
+  - build-hot-set
+  - tier-refresh
+  - usage-rollup
+  - reap-stale-sessions          # no_agent: close session rows a killed worker left open — Hermes closes them only on the normal path, so an inflated "finished vs started" denominator is otherwise permanent (okengine#514)
+  - lane-toolcall-probe          # no_agent: verify each write lane's REAL tool array still yields structured tool calls — a stack that generates a correct call but fails to PARSE it returns prose with finish_reason=stop, so the lane writes nothing and the run still reports success (okengine#518)
+  - corpus-indexer
+  - ensure-readable              # generic: keep vault files world-readable for the reader
+  - canonical-assemble           # generic: fuse per-source observations -> canonical entity (okengine#38)
+  # --- health / dashboards / stats ---
+  - kb-health-refresh
+  - refresh-kb-dashboards
+  - project-stats-refresh
+  - page-quality-audit
+  - wiki-health-audit
+  - source-portfolio-refresh     # no_agent corpus-composition dashboard (complements source-staleness)
+  - emerging-topics             # no_agent surging/sustained stories without a hub page (okengine#1157)
+  - brief-coverage              # no_agent daily/weekly briefs vs the period's top stories (okengine#1158)
+  - corpus-audit                # no_agent vocabulary-drift + dead-field standing detector
+  - classify-new-sources        # no_agent signal_class producer (okengine#221) — fixes D6 dead field
+  # contradictions-refresh migrated to the okengine.contradictions extension (okengine#131 §11)
+  # --- conformance / lint / repair ---
+  - lint-watcher
+  - schema-drift-lint
+  - conformance-audit
+  - content-lint                 # no_agent degeneration monitor (word-salad / CJK-fusion) -> wiki/operational/content-lint.md
+  - render-lint                  # no_agent render-surface monitor (crawls the reader) -> wiki/operational/render-lint.md
+  - deployment-validate
+  - policy-audit                # no_agent verification of the composed runtime policy artifact
+  - fleet-health
+  - collection-health             # no_agent configured-source freshness/yield ledger projection (#274)
+  - reference-integrity          # exact-path missing/moved relationship inventory (#432)
+  - grounding-audit
+  - review-autoverify          # deterministic evidence-graded needs_review clearing (#313)
+  - condition-recheck         # clears flags whose mechanical defect was repaired (#547)
+  - review-reconcile           # prunes _review-queue.md to one outstanding row per live page
+  - review-queue
+  - registry-coverage        # census: why review-autoverify is not clearing (#541)
+  - review-drain                 # bounded local-evidence drain for substantive needs_review pages
+  - operator-dashboard
+  - health-export
+  - observability-validation    # validates live signals agree; a producer unit test is not enough (#587)
+  - relink-prose-sources
+  - schema-type-drain
+  - normalize-entity-schema
+  - repair-broken-frontmatter
+  - repair-carried-provenance
+  - repair-yaml-apply
+  - repair-yaml-propose
+  - sanitize-frontmatter-updated
+  - rotate-wiki-log
+  - detect-field-loss
+  - broken-wikilinks-drain
+  - model-write-repair-drain     # guarded, receipt-backed executor for historical contract findings
+  - normalize-bare-name-links    # deterministic: bare-name wikilink -> canonical entity path
+  - source-backlink-drain
+  - orphans-drain
+  - publisher-canonical-drain    # generic source-publisher canonicalization
+  # --- cost safety ---
+  - budget-guard                 # no_agent spend cap: pauses agent crons over budget (okengine#35)
+
+engine-template:
+  # --- ingest pipeline (selector generic, prompt domain) ---
+  - raw-backfill
+  - entity-backfill
+  - concept-backfill
+  - daily-brief
+  # --- source hygiene (quality / staleness: generic frame, domain judgment) ---
+  - source-quality-backfill
+  - source-staleness-refresh
+  # --- classification drains (mechanism generic, classifier seed domain) ---
+  - schema-classify-drain
+  - page-quality-enrich
+  # --- curated-field enrichment (apply-curated-frontmatter to a type) ---
+  - curated-fields-guard
+  # --- analysis synthesis (delta selector generic, trend voice domain — okengine#37) ---
+  - trends-refresh
+  # NOTE: forecasting (prediction-candidate-watch/grade/regrade) was migrated out of the
+  # engine fleet into the first-party `okengine.predictions` extension (extensions/).
+
+domain:
+  # The engine ships ZERO domain jobs — each domain pack declares its own here
+  # (and supplies their full defs in <pack>/crons/domain-crons.json). This list
+  # is consulted only when SPLITTING a live deployment's jobs.json back into
+  # sources; the forward regen path reads the pack's domain-crons.json directly.
+  # Examples a pack supplies: ingest feeds, delivered digests/briefs,
+  # domain-specific forecasting (calibration, backtest, event ledger/scoring), and
+  # any domain analytics. (The generic prediction lifecycle is engine-template.)
+  []

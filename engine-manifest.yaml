@@ -1,0 +1,209 @@
+# OKEngine — engine manifest.
+#
+# OKEngine (Open Knowledge Engine) is an engine for swappable-topic LLM wikis — the catalyst is Karpathy's
+# LLM-maintained-wiki pattern. It's the reusable layer that turns a pinned Hermes-Agent into an
+# agent that builds and maintains a topic wiki: the enforced MCP write path,
+# conformance/validation, index/health/tiering, repair drains, the cron machinery, and the
+# framework CLI. Security is the first concrete domain profile. Pages are portable via OKF
+# (Open Knowledge Format) — a small interoperability floor, not the origin or center.
+#
+# A live deployment = OKEngine @ a pinned Hermes  +  ONE domain pack.
+# The engine is domain-agnostic; all domain knowledge lives in the pack
+# (schema.yaml + persona + feeds + crons + content). See INSTALL.md and
+# docs/deploy-a-new-domain.md.
+version: 1
+engine_release: v0.16.5  # PATCH: private-name publish guard, self-check false alarms, service-endpoint source identity (okengine#1220)
+
+runtime:
+  # Hermes is a PINNED DEPENDENCY, not vendored into this repo. You clone Hermes
+  # at the pinned tag, apply patches/, then overlay the engine_layer below.
+  description: pinned Hermes-Agent (cloned separately, patched + overlaid — see INSTALL.md)
+  upstream: https://github.com/NousResearch/hermes-agent.git
+  pinned_version: v1.0.7           # upstream git tag v1.0.7 (Hermes moved to plain semver tags at 1.0)
+  pinned_tag: v1.0.7
+  pinned_sha: 364f6582025d4c9c85690e1030924699f175b02d   # commit the tag resolves to; build-engine-image.sh verifies the clone matches
+  carried_patches: patches/target-v1.0.7/  # the 19 carried patch artifacts apply.sh selects; inventory.json is the registry (okengine#1164)
+  # Engine-side dependency overrides and floors, keyed by Hermes pin: scripts/build-engine-image.sh
+  # branches its Dockerfile surgery on the pin, so a rollback build of the previous pin still
+  # produces the previous image. Hermes and its lock stay unmodified.
+  #  - An entry with `wheel` is INSTALLED over Hermes's frozen uv.lock after Hermes, from that
+  #    vendored, checksum-verified wheel; drop it once the pinned lock carries a version at least as
+  #    good.
+  #  - An entry with `floor` is NOT installed: Hermes's lock already meets it (never downgrade). The
+  #    build refuses a lock below the floor and asserts the floor in the built image.
+  dependency_overrides:
+    v2026.9.14:
+      croniter:
+        version: 6.2.4
+        hermes_lock: 6.0.0
+        wheel: vendor/python-build/croniter-6.2.4-py3-none-any.whl
+        reason: >-
+          cron-plus computes next_run_at with the gateway venv's croniter; 6.0.0 keeps the base's UTC
+          offset when the next fire crosses DST, so fixed-hour lanes fire an hour late on fall-back
+          and an hour early, then again on time, on spring-forward. 6.2.4 matches the CI and host
+          locks (ci/tooling/*.requirements.lock). The image build and the scheduler-dst deployment
+          check run scripts/cron/croniter_dst_selftest.py against the gateway interpreter.
+      brotlicffi:
+        version: 1.2.1.0
+        hermes_lock: 1.2.0.2
+        wheel: vendor/python-build/brotlicffi-1.2.1.0-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+        reason: >-
+          okengine#1092: 1.2.0.2 carries KEV CVE-2026-111497. Installed over Hermes's pin by the
+          security-overrides block in scripts/build-engine-image.sh.
+      anyio:
+        version: 4.14.2
+        hermes_lock: 4.12.1
+        wheel: vendor/python-build/anyio-4.14.2-py3-none-any.whl
+        reason: >-
+          okengine#1092: 4.12.1 carries critical CVE-2026-63374. Installed over Hermes's pin by the
+          security-overrides block in scripts/build-engine-image.sh.
+      certifi:
+        version: 2026.10.18
+        hermes_lock: 2026.5.20
+        wheel: vendor/python-build/certifi-2026.10.18-py3-none-any.whl
+        reason: >-
+          okengine#1092: 2026.5.20 carries critical GHSA-6q48-6c7w-9gw2. Installed over Hermes's pin by
+          the security-overrides block in scripts/build-engine-image.sh.
+    v1.0.7:
+      croniter:
+        floor: 6.2.4
+        hermes_lock: 6.2.4
+        reason: >-
+          Hermes 1.0 pins croniter 6.2.4 as a core dependency, the DST-correct version CI locks, so
+          the v2026.9.14 override is dropped. The build refuses a lock below it and runs
+          scripts/cron/croniter_dst_selftest.py against the gateway interpreter.
+      brotlicffi:
+        floor: 1.2.1.0
+        hermes_lock: 1.2.1.0
+        reason: >-
+          okengine#1092 (KEV CVE-2026-111497). Hermes's lock (the messaging extra) is at the fix.
+      anyio:
+        floor: 4.14.2
+        hermes_lock: 4.15.1
+        reason: >-
+          okengine#1092 (CVE-2026-63374). Hermes's lock is newer than the fix; the vendored 4.14.2
+          wheel would downgrade it.
+      certifi:
+        floor: 2026.10.18
+        hermes_lock: 2026.10.19
+        reason: >-
+          okengine#1092 (GHSA-6q48-6c7w-9gw2). Hermes's lock is newer than the fix; the vendored
+          2026.10.18 wheel would downgrade it.
+      node:
+        floor: 26.12.1
+        hermes_lock: 26.15.1
+        reason: >-
+          okengine#1092 (KEV CVE-2026-111497). Node now comes from PM's pm/lock.json, not a
+          node_source stage, so there is no line to re-pin; the build checks pm/lock.json and the
+          image's `node --version`.
+      pyyaml:
+        floor: "6.0"
+        hermes_lock: 6.0.3
+        reason: >-
+          No longer a direct Hermes dependency. The image gets it only through --all-extras
+          (trace-upload -> huggingface-hub; voice and stt-whisper -> faster-whisper), while the
+          engine and cron-plus import yaml. The build asserts it in the image; a narrower extras set
+          would need an engine-side install.
+
+dependencies:
+  # External plugins the engine REQUIRES at runtime — cloned separately by the
+  # operator, NOT vendored into this repo. Pinned by commit (see INSTALL.md §4).
+  cron-plus:
+    role: subprocess-per-job cron scheduler — the engine's whole cron fleet
+          (the deployed config/cron-plus-jobs.json) runs on it; without it nothing
+          schedules.
+    upstream: https://github.com/jalewis/hermes-cron-plus.git
+    pinned_sha: 7dfea39a2e6389301706e26ac95f2d6c01474d87   # v0.3.3: own-page attribution by page identity (#1202); v0.3.2: receipts check item-owned writes (#1202); v0.3.1: loads on Hermes 1.0 (kind: standalone); v0.3.0 in-process agent jobs + stock provider mode (#1164)
+    install_to: ~/.hermes/plugins/cron-plus
+
+engine_layer:
+  okf_contract:
+    - tools/schema_validator.py          # OKF conformance contract (validator + write-guard hook; prefers .okengine/composed-schema.yaml, okengine#133)
+    - tools/policy_plane.py              # canonical policy composition, capabilities, audit findings, coverage, and runtime digest (#283)
+    - config/base-schema.yaml            # engine-owned universal layer merged under every pack schema
+    # schema_lib.compose_schema (scripts/cron/) is the N-way fold (okengine#90 P3 / #133)
+  cron_machinery:
+    - config/cron-tiers.yaml             # engine/engine-template/domain classification
+    - config/engine-crons.json           # the engine half of the cron fleet (source)
+    - scripts/cron_pack_split.py         # split/merge/regen/dump generator
+    - scripts/lane_writers.py            # per-deployment lane writer render + stale-writer prune/gate (okengine#1029)
+    - scripts/cron/                      # engine + engine-template scripts + shared libs (schema_lib, okf_migrate, kb_*, tier_*)
+    - config/source-connector.schema.yaml # declarative Bundle/Query/Enrichment/Stream/Poll contract
+  ops_tooling:
+    - scripts/deploy.sh                  # one-command pack bring-up: validate -> seed -> build -> compose up -> crons -> verify
+    - scripts/post_deploy_verify.sh      # live end-to-end post-deploy checks (reader/MCP/write-path/cron-plus/qmd)
+    - scripts/publish-snapshot.sh        # gated no-history public GitHub snapshot builder (never pushes)
+    - scripts/ensure-runtime.sh          # seed a pack's .hermes-data/config.yaml (host-owned) before compose-up
+    - scripts/deploy-cron-scripts.sh
+    - scripts/install-cron-plus.sh       # clone the pinned external cron-plus plugin into the pack runtime
+    - scripts/deploy-cron-plus-jobs.sh
+    - scripts/dump-cron-plus-jobs.sh
+    - scripts/regen-cron-plus-jobs.sh
+    - scripts/cron-plus.sh
+    - scripts/cron-plus-logs.sh
+    - scripts/extract-pdfs.sh            # stage-1 PDF->text companions (host-side, generic)
+    - scripts/extract-html.py            # stage-1 HTML->article-text companions (generic; trafilatura/readability/stdlib)
+    - scripts/extract-docs.py            # stage-1 DOCX/PPTX->text companions (optional python-docx/pptx; graceful skip)
+    - scripts/extract-raw.sh             # stage-1 wrapper: runs every shipped extractor over raw/ under one flock
+    - requirements-extract.txt           # host-side optional extractor deps (docx/pptx/xlsx/rtf/html)
+    - scripts/install-extract-cron.sh    # idempotent host-crontab installer for extract-raw.sh (cron-as-code)
+  framework_cli:
+    - scripts/framework.py                # branded CLI: `init` (scaffold) + `validate` (pre-deploy pack check)
+    - scripts/framework_init.py           # pack scaffolder (delegated to by `framework init`)
+    - scripts/framework_validate.py       # pre-deploy pack-spec validator (OFFLINE pack-source conformance)
+    - scripts/framework_status.py         # `status`: compact LIVE deployment summary over the shared checks (okengine#405)
+    - scripts/framework_doctor.py         # `doctor`: bounded LIVE diagnostics over the shared checks (okengine#405)
+    - scripts/framework_diagnostics.py    # shared status/doctor plumbing: host deployment resolution + finding emit (okengine#405)
+    - scripts/engine_meta.py              # single source of truth for engine/Hermes pins (init stamps, validate enforces)
+  extension_system:
+    - extensions/                         # tier-1 engine-shipped extension discovery root (present≠enabled; okengine#134)
+    - scripts/extension_manifest.py       # extension.yaml parse + §6 validation (okengine#134)
+    - scripts/extension_discovery.py      # three-tier discovery scanner + no-shadow/duplicate-id guard + enabled-state (okengine#134, #113)
+    - scripts/extension_compose.py        # enabled-extension cron synthesis + namespacing + conflict-check (okengine#113)
+    - scripts/extension_tokens.py         # host-side per-extension MCP token mint/revoke (okengine#132)
+    - scripts/framework_extensions.py     # `framework extensions {list,inspect,validate,enable,disable,stage-plan}` (okengine#134, #113, #128)
+  corpus_helpers:
+    - scripts/backfill_source_fields.py
+    - scripts/backfill_typeless_type.py
+    - scripts/normalize_publishers.py
+    - scripts/normalize_vocabulary.py       # map a minted vocabulary (raw/ or wiki/) onto values the schema declares (okengine#594, #595)
+  reader:
+    - okengine-reader/                      # generic OKF vault reader (markdown + backlinks + PDF)
+    - okengine-charts/                      # shared ECharts panel charts: browser (reader + cockpit) and server-side SVG for PDFs (okengine#1151)
+    - okengine-cockpit/                     # function-oriented "intelligence cockpit" reader (stream rail + briefings/predictions/dashboards tabs + OPTIONAL pack-config-driven watchlist/competitors); reads schema.yaml `cockpit:` block, no hermes import
+  mcp_query_surface:
+    - okengine-mcp/                         # MCP servers: read-only query (server.py) + enforced write path (write_server.py / okengine-write, G1)
+  config_reference:
+    - config/config.yaml.template
+  plugins:
+    - plugins/model-providers/custom     # local OpenAI-compatible endpoint (reasoning_effort:none lever)
+    - plugins/model-providers/openrouter # OpenRouter fallback provider
+    - plugins/web/serper                 # Serper web-search backend (okengine#190; pairs with patch 09)
+  docs:
+    - INSTALL.md                         # stock-Hermes -> OKEngine procedure
+    - docs/deploy-a-new-domain.md        # pack spec + quickstart
+    - docs/install-selected-pack.md      # operator happy path: list -> pull -> deploy a catalog pack
+    - docs/engine-domain-boundary.md
+    - docs/sharded-scan-discipline.md    # rglob-vs-glob convention for sharded namespaces
+    - docs/ingest-extraction.md          # stage-1 extraction pipeline + host-cron vs cron-plus rationale
+    - docs/source-connectors.md          # pack connector contract, fixtures, trust, archival, and runtime
+    - docs/kb-tooling.md
+    - docs/okf-alignment.md
+    - docs/okf/                          # the OKF pattern guides (1-4) + deployment-topology
+  tests:
+    # The whole offline suite (run with `make test` / `make check`). Listed as the directory —
+    # like scripts/cron/ above — so it can't drift out of date as tests are added. Covers the
+    # cron machinery, write/converge path, schema validator, MCP auth + index maintainer, reader,
+    # framework CLI, extractors, canonical assembler, and the post-deploy verifier.
+    - tests/
+
+generated_artifacts:
+  # produced by the deploy/regen pipeline (cron_pack_split merge of engine-crons +
+  # the pack); NOT hand-edited and NOT shipped in this repo.
+  - config/cron-plus-jobs.json
+
+pack:
+  description: the per-deployment domain (schema, content, crons, prompts, scripts, data, feeds, persona)
+  spec: docs/deploy-a-new-domain.md
+  scaffold: python scripts/framework.py init <path> --domain "..."
+  location_env: CRON_PACK_DIR        # points the cron generator at the pack

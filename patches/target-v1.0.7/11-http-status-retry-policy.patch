@@ -1,0 +1,1332 @@
+diff --git a/agent/agent_init.py b/agent/agent_init.py
+index 8220cf0ba153e93276ac5dfbd49c97c88329e7a1..34b69fa81d27ce8f0a75c057e3caca1eb2f120ee 100644
+--- a/agent/agent_init.py
++++ b/agent/agent_init.py
+@@ -1248,6 +1248,9 @@ def _apply_agent_section(agent, _agent_cfg):
+     except (TypeError, ValueError):
+         _api_retries = 3
+     agent._api_max_retries = _api_retries
++    # okengine 11: per-status total-attempt/fallback contract (agent/okengine_http_status_policy.py).
++    from agent.okengine_http_status_policy import parse_http_status_policy
++    agent._http_status_policy = parse_http_status_policy(_agent_section.get("http_status_policy"), _api_retries)
+     # Bounded post-exhaustion auto-recovery cycles once retries AND the fallback chain are spent
+     # on a transient outage (agent/turn_recovery_autorecover.py). 0 disables the ladder.
+     try:
+diff --git a/agent/okengine_http_status_policy.py b/agent/okengine_http_status_policy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b39460520efd763698c7e2d3e340636d99ec0f69
+--- /dev/null
++++ b/agent/okengine_http_status_policy.py
+@@ -0,0 +1,71 @@
++"""OKEngine: per-HTTP-status total-attempt and fallback contract (``agent.http_status_policy``).
++
++A local inference pool can publish status-specific contracts, for example 503 (capacity) for six
++total attempts, 500 for two, 404 and 504 for one, all without falling back to a paid provider.
++``max_attempts`` counts the first request. ``fallback: false`` vetoes every fallback path through
++the same ``hook_declines_fallback`` flag a ``transform_api_error_classification`` verdict sets, but
++stamped by the retry loop itself so a plugin failure cannot drop it (the hook fails open).
++
++No loop-ceiling seed is needed: ``handle_api_error`` returns this status's ``max_retries`` and the
++conversation loop copies it back into its ``while retry_count < max_retries`` state.
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Any, Dict, Optional
++
++
++def parse_http_status_policy(raw: Any, default_attempts: int) -> Dict[str, Dict[str, Any]]:
++    """Validated ``{"<status>": {"max_attempts": int, "fallback": bool}}``; invalid rules drop."""
++    policy: Dict[str, Dict[str, Any]] = {}
++    if not isinstance(raw, dict):
++        return policy
++    for status, rule in raw.items():
++        if not isinstance(rule, dict) or isinstance(status, (bool, float)):
++            continue
++        raw_attempts = rule.get("max_attempts", default_attempts)
++        if isinstance(raw_attempts, (bool, float)):
++            continue
++        try:
++            status_int = int(status)
++            attempts = int(raw_attempts)
++        except (TypeError, ValueError):
++            continue
++        if not 100 <= status_int <= 599 or attempts < 1:
++            continue
++        fallback = rule.get("fallback", True)
++        if not isinstance(fallback, bool):
++            continue
++        policy[str(status_int)] = {"max_attempts": attempts, "fallback": fallback}
++    return policy
++
++
++@dataclass(frozen=True)
++class StatusBound:
++    bound: bool
++    max_retries: int
++    allow_fallback: bool
++    exhausted: bool
++
++
++def status_bound(agent: Any, status_code: Optional[int], retry_count: int, max_retries: int) -> StatusBound:
++    """The contract for this failed request. ``retry_count`` counts failures before it, so this
++    request is attempt ``retry_count + 1``; an early recovery branch cannot refund the bound.
++    Without a policy ``max_retries`` is untouched; with one, an unlisted status keeps the generic
++    ``api_max_retries`` rather than the loop ceiling a wider rule raised."""
++    policy = getattr(agent, "_http_status_policy", None) or {}
++    rule = policy.get(str(status_code))
++    if not isinstance(rule, dict):
++        return StatusBound(False, agent._api_max_retries if policy else max_retries, True, False)
++    attempts = rule["max_attempts"]
++    return StatusBound(True, attempts, rule["fallback"], retry_count + 1 >= attempts)
++
++
++def veto_fallback(classified: Any) -> None:
++    """Mark ``classified`` so every fallback path declines it (1.0's hook opt-out flag)."""
++    context = getattr(classified, "error_context", None)
++    if not isinstance(context, dict):
++        context = {}
++        classified.error_context = context
++    context["hook_declines_fallback"] = True
++    classified.should_fallback = False
+diff --git a/agent/turn_api_error.py b/agent/turn_api_error.py
+index 5b8be2dc31063e831374b26813d89ba6c91cb7a0..44573baac73f0ede08d15d84ad2c04f1036234a7 100644
+--- a/agent/turn_api_error.py
++++ b/agent/turn_api_error.py
+@@ -66,6 +66,10 @@ def handle_api_error(
+     preflight re-runs against the fallback's context window (#84733)."""
+     _provider_overflow_recovery_pending = False
+     failed_on_route = count_failed_route_attempt(agent, route_attempts)
++    # okengine 11: this status's own total-attempt bound and fallback permission.
++    from agent.okengine_http_status_policy import status_bound, veto_fallback
++    _status = status_bound(agent, getattr(api_error, "status_code", None), retry_count, max_retries)
++    max_retries = _status.max_retries
+ 
+     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ApiErrorVerdict:
+         if action == "return" and isinstance(result, dict) and result.get("failed"):
+@@ -87,10 +91,12 @@ def handle_api_error(
+     if agent.thinking_callback:
+         agent.thinking_callback("")
+ 
+-    _recovered, active_system_prompt = recover_before_classification(
+-        agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
+-        active_system_prompt=active_system_prompt,
+-    )
++    _recovered = False
++    if not _status.exhausted:
++        _recovered, active_system_prompt = recover_before_classification(
++            agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
++            active_system_prompt=active_system_prompt,
++        )
+     if _recovered:
+         return _verdict("continue")
+ 
+@@ -136,6 +142,8 @@ def handle_api_error(
+         base_url=str(getattr(agent, "base_url", "") or ""),
+         api_key=getattr(agent, "api_key", None),
+     )
++    if not _status.allow_fallback:
++        veto_fallback(classified)
+     logger.debug(
+         "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
+         classified.reason.value, classified.status_code,
+@@ -154,10 +162,12 @@ def handle_api_error(
+         reason=classified.reason.value,
+     )
+ 
+-    _recovered, recovered_with_pool = recover_after_classification(
+-        agent, api_error, classified, _retry, status_code=status_code, error_context=error_context,
+-        messages=messages, api_messages=api_messages,
+-    )
++    _recovered, recovered_with_pool = False, False
++    if not _status.exhausted:
++        _recovered, recovered_with_pool = recover_after_classification(
++            agent, api_error, classified, _retry, status_code=status_code, error_context=error_context,
++            messages=messages, api_messages=api_messages,
++        )
+     if _recovered:
+         return _verdict("continue")
+ 
+@@ -208,25 +218,27 @@ def handle_api_error(
+     if _ce.action != "fallthrough":
+         return _verdict(_ce.action, _ce.result)
+ 
+-    _ov = recover_from_overflow(
+-        agent, api_error, classified, _retry, status_code=status_code, error_msg=error_msg,
+-        wrapped_output_cap_budget=_wrapped_output_cap_budget, messages=messages,
+-        api_messages=api_messages, system_message=system_message,
+-        active_system_prompt=active_system_prompt, conversation_history=conversation_history,
+-        approx_tokens=approx_tokens, compression_attempts=compression_attempts,
+-        max_compression_attempts=max_compression_attempts, api_call_count=api_call_count,
+-        effective_task_id=effective_task_id,
+-    )
+-    messages = _ov.messages
+-    active_system_prompt = _ov.active_system_prompt
+-    conversation_history = _ov.conversation_history
+-    approx_tokens = _ov.approx_tokens
+-    compression_attempts = _ov.compression_attempts
+-    is_context_length_error = _ov.is_context_length_error
+-    if _ov.provider_overflow_recovery_pending:
+-        _provider_overflow_recovery_pending = True
+-    if _ov.action != "fallthrough":
+-        return _verdict(_ov.action, _ov.result)
++    is_context_length_error = False
++    if not _status.exhausted:
++        _ov = recover_from_overflow(
++            agent, api_error, classified, _retry, status_code=status_code, error_msg=error_msg,
++            wrapped_output_cap_budget=_wrapped_output_cap_budget, messages=messages,
++            api_messages=api_messages, system_message=system_message,
++            active_system_prompt=active_system_prompt, conversation_history=conversation_history,
++            approx_tokens=approx_tokens, compression_attempts=compression_attempts,
++            max_compression_attempts=max_compression_attempts, api_call_count=api_call_count,
++            effective_task_id=effective_task_id,
++        )
++        messages = _ov.messages
++        active_system_prompt = _ov.active_system_prompt
++        conversation_history = _ov.conversation_history
++        approx_tokens = _ov.approx_tokens
++        compression_attempts = _ov.compression_attempts
++        is_context_length_error = _ov.is_context_length_error
++        if _ov.provider_overflow_recovery_pending:
++            _provider_overflow_recovery_pending = True
++        if _ov.action != "fallthrough":
++            return _verdict(_ov.action, _ov.result)
+ 
+     _ue = settle_unrecovered_error(
+         agent, api_error=api_error, classified=classified, _retry=_retry, status_code=status_code,
+@@ -238,6 +250,7 @@ def handle_api_error(
+         conversation_history=conversation_history, approx_tokens=approx_tokens,
+         retry_count=retry_count, max_retries=max_retries, compression_attempts=compression_attempts,
+         api_call_count=api_call_count, current_turn_user_idx=current_turn_user_idx,
++        status_policy_bound=_status.bound,
+     )
+     active_system_prompt = _ue.active_system_prompt
+     retry_count = _ue.retry_count
+@@ -309,7 +322,7 @@ def settle_unrecovered_error(
+     _provider: Any, _base: Any, _model: Any, messages: Any, api_messages: Any, api_kwargs: Any,
+     active_system_prompt: Any, conversation_history: Any, approx_tokens: Any, retry_count: Any,
+     max_retries: Any, compression_attempts: Any, api_call_count: Any, error_context: Any = None,
+-    current_turn_user_idx: Any = None,
++    current_turn_user_idx: Any = None, status_policy_bound: bool = False,
+ ) -> UnrecoveredErrorVerdict:
+     """Decide the fate of an API error that every recovery chain declined: local validation /
+     non-retryable client errors (provider stale-credential self-heal first, then fallback, then a
+@@ -422,7 +435,8 @@ def settle_unrecovered_error(
+         # transport errors (stale pool, TCP reset). A socket that never opened defers the rebuild
+         # behind a pending fallback chain; it is still owed when no fallback activates.
+         defer_rebuild = not _retry.primary_recovery_attempted and not rebuild_primary_before_fallback(agent, api_error)
+-        if not defer_rebuild and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries):
++        # okengine 11: a status-bound total is not reopened by a rebuild or the recovery ladder.
++        if not status_policy_bound and not defer_rebuild and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries):
+             retry_count = 0
+             return _verdict("continue")
+         if not _hook_declines_fallback:
+@@ -435,13 +449,13 @@ def settle_unrecovered_error(
+                 active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
+                 retry_count = compression_attempts = 0
+                 return _verdict("break")
+-        if defer_rebuild and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries):
++        if defer_rebuild and not status_policy_bound and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries):
+             retry_count = 0
+             return _verdict("continue")
+         # Fallback first (above); only with nothing left to move to does the bounded auto-recovery
+         # ladder park the turn on a transient outage instead of ending it (#85426, #107307).
+         from agent.turn_recovery_autorecover import auto_recover_after_exhaustion
+-        _ladder = auto_recover_after_exhaustion(
++        _ladder = None if status_policy_bound else auto_recover_after_exhaustion(
+             agent, api_error, classified, _retry, messages=messages,
+             conversation_history=conversation_history, api_call_count=api_call_count,
+         )
+diff --git a/agent/turn_overflow.py b/agent/turn_overflow.py
+index 73767bf6fc5035d4e3712cb9bc7c16d1e242f048..6c94f4ad22a5928c1b879ae81c64b3a666b233f4 100644
+--- a/agent/turn_overflow.py
++++ b/agent/turn_overflow.py
+@@ -480,14 +480,17 @@ def _clamp_output_cap(st: _Recovery, _retry: TurnRetryState, available_out: int,
+     # Also compress history so the retry doesn't spin on max_tokens alone; dropping the
+     # middle window makes the total fit. Compression must never turn an output-cap error
+     # fatal — on error, fall through and retry on max_tokens alone.
+-    try:
+-        deferred, _shrank, _new_tokens = st.compress_scored_by_tokens(request_input_estimate, _retry)
+-        if deferred is not None:
+-            return deferred
+-    except Exception:
+-        logger.warning(
+-            "%sOutput-cap compression hit an error; retrying on max_tokens only.", agent.log_prefix
+-        )
++    # okengine 11: with compaction disabled, only adjust max_tokens; never rewrite the transcript.
++    if getattr(agent, "compression_enabled", True):
++        try:
++            deferred, _shrank, _new_tokens = st.compress_scored_by_tokens(request_input_estimate, _retry)
++            if deferred is not None:
++                return deferred
++        except Exception:
++            logger.warning(
++                "%sOutput-cap compression hit an error; retrying on max_tokens only.", agent.log_prefix
++            )
++    # The request is rebuilt with the corrected cap even when messages were left untouched.
+     _retry.restart_with_compressed_messages = True
+     return st.done("break")
+ 
+diff --git a/tests/agent/test_okengine_http_status_policy.py b/tests/agent/test_okengine_http_status_policy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1b04553d08e1aa6b0349e0d6480230c2034f777
+--- /dev/null
++++ b/tests/agent/test_okengine_http_status_policy.py
+@@ -0,0 +1,1057 @@
++"""okengine 11: local pool HTTP status contracts on the real agent and retry surfaces."""
++
++import json
++import ssl
++from contextlib import contextmanager
++
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from run_agent import AIAgent
++
++
++@contextmanager
++def _no_backoff():
++    """Skip the real waits: the error backoff and the post-exhaustion recovery ladder's wait."""
++    with (
++        patch("agent.turn_api_error.interruptible_backoff_sleep", autospec=True, return_value=None),
++        patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", autospec=True, return_value=None),
++    ):
++        yield
++
++
++@pytest.fixture(autouse=True)
++def _isolated_home(monkeypatch, tmp_path):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++
++
++
++class _HTTPError(Exception):
++    def __init__(self, status):
++        super().__init__(f"Error code: {status} - local pool capacity")
++        self.status_code = status
++        self.response = SimpleNamespace(headers={})
++        self.body = {"error": {"message": "local pool capacity"}}
++
++
++class _ContextOverflowError(Exception):
++    def __init__(self):
++        message = (
++            "This model's maximum context length is 128000 tokens. "
++            "However, you requested 140000 tokens."
++        )
++        super().__init__(message)
++        self.status_code = 400
++        self.response = SimpleNamespace(headers={})
++        self.body = {"error": {"message": message}}
++
++
++class _WrappedOutputCapError(Exception):
++    def __init__(self):
++        message = (
++            "Error code: 429 - [400]: max_tokens (32768) exceeds "
++            "model maximum output tokens (8192)"
++        )
++        super().__init__(message)
++        self.status_code = 429
++        self.response = SimpleNamespace(headers={})
++        self.body = {"error": {"message": message}}
++
++
++def _agent(config, *, fallback_model=None, model="qwen3-coder:30b"):
++    with (
++        patch("hermes_cli.config.load_config_readonly", autospec=True, return_value=config),
++        patch("model_tools.get_tool_definitions", autospec=True, return_value=[]),
++        patch("model_tools.check_toolset_requirements", autospec=True, return_value={}),
++        patch("agent.process_bootstrap.OpenAI", autospec=True),
++    ):
++        return AIAgent(
++            api_key="fixture-key", base_url="http://127.0.0.1:11436/v1",
++            provider="custom", model=model, max_iterations=2,
++            quiet_mode=True, skip_context_files=True, skip_memory=True,
++            fallback_model=fallback_model,
++        )
++
++
++def test_documented_local_pool_policy_is_parsed():
++    agent = _agent({"agent": {
++        "api_max_retries": 3,
++        "http_status_policy": {
++            404: {"max_attempts": 1, "fallback": False},
++            500: {"max_attempts": 2, "fallback": False},
++            503: {"max_attempts": 6, "fallback": False},
++            504: {"max_attempts": 1, "fallback": False},
++        },
++    }})
++    assert agent._api_max_retries == 3
++    assert agent._http_status_policy == {
++        "404": {"max_attempts": 1, "fallback": False},
++        "500": {"max_attempts": 2, "fallback": False},
++        "503": {"max_attempts": 6, "fallback": False},
++        "504": {"max_attempts": 1, "fallback": False},
++    }
++
++
++@pytest.mark.parametrize(
++    "bad_rule",
++    [
++        {"max_attempts": 0, "fallback": False},
++        {"max_attempts": True, "fallback": False},
++        {"max_attempts": 1.5, "fallback": False},
++        {"max_attempts": "nope", "fallback": False},
++        {"max_attempts": 2, "fallback": "false"},
++    ],
++)
++def test_invalid_status_rule_does_not_expand_or_change_fallback(bad_rule):
++    agent = _agent({"agent": {
++        "api_max_retries": 3,
++        "http_status_policy": {503: bad_rule},
++    }})
++    assert agent._http_status_policy == {}
++
++
++@pytest.mark.parametrize(
++    "bad_policy",
++    [None, [], "503", {True: {"max_attempts": 6, "fallback": False}},
++     {99: {"max_attempts": 6, "fallback": False}},
++     {600: {"max_attempts": 6, "fallback": False}},
++     {503.5: {"max_attempts": 6, "fallback": False}},
++     {503: None}],
++)
++def test_invalid_policy_or_status_key_cannot_expand_attempts(bad_policy):
++    agent = _agent({"agent": {
++        "api_max_retries": 3,
++        "http_status_policy": bad_policy,
++    }})
++    assert agent._http_status_policy == {}
++
++
++def test_missing_optional_status_fields_keep_generic_attempts_and_default_fallback():
++    agent = _agent({"agent": {
++        "api_max_retries": 3,
++        "http_status_policy": {503: {}},
++    }})
++    assert agent._http_status_policy == {
++        "503": {"max_attempts": 3, "fallback": True},
++    }
++
++
++def test_503_retries_six_total_requests_without_paid_fallback():
++    config = {"agent": {
++        "api_max_retries": 3,
++        "http_status_policy": {503: {"max_attempts": 6, "fallback": False}},
++    }}
++    agent = _agent(config, fallback_model=[{"provider": "openrouter", "model": "gpt-4o"}])
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(len(attempts) + 1)
++        raise _HTTPError(503)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_activate_fallback", autospec=True) as fallback,
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == 6, f"503 contract requires six total attempts, saw {attempts}"
++    fallback.assert_not_called()
++    assert result["failed"] is True
++
++
++@pytest.mark.parametrize(
++    ("status", "max_attempts"),
++    [(404, 1), (500, 2), (504, 1)],
++)
++def test_local_pool_error_obeys_status_bound_and_never_falls_back(status, max_attempts):
++    config = {"agent": {
++        "api_max_retries": 3,
++        "http_status_policy": {status: {"max_attempts": max_attempts, "fallback": False}},
++    }}
++    agent = _agent(config, fallback_model=[{"provider": "openrouter", "model": "gpt-4o"}])
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(len(attempts) + 1)
++        raise _HTTPError(status)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_activate_fallback", autospec=True) as fallback,
++        patch.object(agent, "_try_recover_primary_transport", autospec=True) as transport_recovery,
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == max_attempts, (
++        f"HTTP {status} contract requires {max_attempts} total attempts, saw {attempts}"
++    )
++    fallback.assert_not_called()
++    transport_recovery.assert_not_called()
++    assert result["failed"] is True
++
++
++@pytest.mark.parametrize(
++    ("statuses", "expected_attempts"),
++    [([503, 500], 2), ([500, 503], 6)],
++)
++def test_mixed_http_statuses_use_the_current_status_total_bound(statuses, expected_attempts):
++    config = {"agent": {
++        "api_max_retries": 3,
++        "http_status_policy": {
++            500: {"max_attempts": 2, "fallback": False},
++            503: {"max_attempts": 6, "fallback": False},
++        },
++    }}
++    agent = _agent(config)
++    attempts = []
++
++    def _failed_request(_kwargs):
++        index = len(attempts)
++        status = statuses[min(index, len(statuses) - 1)]
++        attempts.append(status)
++        raise _HTTPError(status)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_activate_fallback", autospec=True) as fallback,
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == expected_attempts, attempts
++    fallback.assert_not_called()
++    assert result["failed"] is True
++
++
++def test_429_no_fallback_policy_blocks_eager_fallback_from_first_attempt():
++    config = {"agent": {
++        "http_status_policy": {429: {"max_attempts": 2, "fallback": False}},
++    }}
++    agent = _agent(config, fallback_model=[{"provider": "openrouter", "model": "gpt-4o"}])
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(429)
++        raise _HTTPError(429)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_activate_fallback", autospec=True) as fallback,
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == 2, attempts
++    fallback.assert_not_called()
++    assert result["failed"] is True
++
++
++def test_no_status_policy_keeps_generic_retry_budget():
++    # auto_recovery_cycles: 0 isolates the per-call budget from 1.0's post-exhaustion ladder.
++    agent = _agent({"agent": {"api_max_retries": 3, "auto_recovery_cycles": 0}})
++    assert agent._http_status_policy == {}
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(503)
++        raise _HTTPError(503)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_recover_primary_transport", autospec=True, return_value=False),
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == 3, attempts
++    assert result["failed"] is True
++
++
++def test_generic_primary_transport_recovery_grants_one_fresh_bounded_cycle(
++    monkeypatch, tmp_path
++):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    agent = _agent({"agent": {"api_max_retries": 2, "auto_recovery_cycles": 0}})
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(len(attempts) + 1)
++        raise _HTTPError(502)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True,
++                     side_effect=_failed_request),
++        patch.object(agent, "_try_recover_primary_transport", autospec=True,
++                     return_value=True) as recovery,
++        patch("agent.relay_llm.execute", autospec=True,
++              side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert attempts == [1, 2, 3, 4], (
++        "one successful primary transport rebuild should reopen exactly one bounded cycle"
++    )
++    recovery.assert_called_once()
++    assert result["failed"] is True
++
++
++@pytest.mark.parametrize(
++    ("error", "expected_attempts"),
++    [
++        (ValueError("malformed local request"), 1),
++        (TypeError("missing local argument"), 1),
++        (TypeError("'NoneType' object is not iterable"), 3),
++        (json.JSONDecodeError("bad provider JSON", "{", 0), 3),
++        (ssl.SSLError("temporary TLS failure"), 3),
++        # Two payload-sanitization attempts precede the ordinary three-attempt bound.
++        (UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogate"), 5),
++    ],
++)
++def test_local_validation_fails_fast_but_provider_shape_and_transport_errors_retry(
++    error, expected_attempts,
++):
++    agent = _agent({"agent": {"api_max_retries": 3, "auto_recovery_cycles": 0}})
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(len(attempts) + 1)
++        raise error
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_recover_primary_transport", autospec=True, return_value=False),
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == expected_attempts, (
++        f"{type(error).__name__} should use {expected_attempts} attempts, saw {attempts}"
++    )
++    assert result["failed"] is True
++
++
++def test_status_policy_fallback_true_preserves_eager_route_for_non_qwen_model():
++    config = {"agent": {
++        "http_status_policy": {429: {"max_attempts": 2, "fallback": True}},
++    }}
++    agent = _agent(
++        config, model="local-general-model",
++        fallback_model=[{"provider": "openrouter", "model": "gpt-4o"}],
++    )
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(429)
++        raise _HTTPError(429)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_activate_fallback", autospec=True, return_value=False) as fallback,
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == 2, attempts
++    assert fallback.call_count >= 1
++    assert result["failed"] is True
++
++
++def test_401_fallback_false_blocks_authentication_failover():
++    config = {"agent": {
++        "http_status_policy": {401: {"max_attempts": 1, "fallback": False}},
++    }}
++    agent = _agent(config, fallback_model=[{"provider": "openrouter", "model": "gpt-4o"}])
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(401)
++        raise _HTTPError(401)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_activate_fallback", autospec=True) as fallback,
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert attempts == [401]
++    fallback.assert_not_called()
++    assert result["failed"] is True
++
++
++@pytest.mark.parametrize("status", [429, 401])
++def test_rate_limit_or_auth_switches_to_real_fallback_and_completes_turn(
++    monkeypatch, tmp_path, status
++):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    agent = _agent(
++        {"agent": {"api_max_retries": 3}}, model="local-general-model",
++        fallback_model=[{"provider": "custom", "model": "alternate-local-model"}],
++    )
++    attempts = []
++
++    def _request(_kwargs):
++        attempts.append((agent.provider, agent.model))
++        if len(attempts) == 1:
++            raise _HTTPError(status)
++        return SimpleNamespace(
++            id="chatcmpl-fallback", object="chat.completion", model=agent.model,
++            choices=[SimpleNamespace(index=0, finish_reason="stop",
++                                     message=SimpleNamespace(role="assistant",
++                                                             content="Fallback recovered",
++                                                             tool_calls=None))],
++            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12),
++        )
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    try:
++        with (
++            patch.object(agent, "_interruptible_api_call", autospec=True,
++                         side_effect=_request),
++            patch("agent.auxiliary_client.resolve_provider_client", autospec=True,
++                  return_value=(agent.client, "alternate-local-model")),
++            patch("agent.relay_llm.execute", autospec=True,
++                  side_effect=_relay_passthrough),
++            _no_backoff(),
++        ):
++            result = agent.run_conversation("fixture request")
++
++        assert attempts == [
++            ("custom", "local-general-model"),
++            ("custom", "alternate-local-model"),
++        ], attempts
++        assert result.get("failed") is not True, result
++        assert result.get("completed") is True, result
++        assert "Fallback recovered" in str(result), result
++    finally:
++        agent.close()
++
++
++def test_unconfigured_status_keeps_generic_bound_when_503_rule_is_wider():
++    config = {"agent": {
++        "api_max_retries": 3, "auto_recovery_cycles": 0,
++        "http_status_policy": {503: {"max_attempts": 6, "fallback": False}},
++    }}
++    agent = _agent(config)
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(502)
++        raise _HTTPError(502)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_recover_primary_transport", autospec=True, return_value=False),
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == 3, attempts
++    assert result["failed"] is True
++
++
++def test_unclassified_local_error_tries_real_fallback_once_before_terminal_result():
++    agent = _agent(
++        {"agent": {"api_max_retries": 3}},
++        fallback_model=[{"provider": "custom", "model": "alternate-local-model"}],
++    )
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append((agent.provider, agent.model))
++        raise ValueError("malformed local request")
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch("agent.auxiliary_client.resolve_provider_client", autospec=True,
++              return_value=(agent.client, "alternate-local-model")),
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert attempts == [
++        ("custom", "qwen3-coder:30b"),
++        ("custom", "alternate-local-model"),
++    ], f"local validation should fail fast on each model, saw {attempts}"
++    assert result["failed"] is True
++
++
++def test_hard_interrupt_after_api_failure_aborts_without_retry_or_fallback():
++    agent = _agent(
++        {"agent": {"api_max_retries": 3}},
++        fallback_model=[{"provider": "custom", "model": "alternate-local-model"}],
++    )
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(agent.model)
++        agent.hard_interrupt("stop failed request")
++        raise _HTTPError(503)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert attempts == ["qwen3-coder:30b"], f"hard stop must not retry: {attempts}"
++    assert result.get("interrupted") is True, result
++
++
++def test_interpreter_shutdown_error_abandons_turn_without_retry_or_fallback(
++    monkeypatch, tmp_path
++):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    agent = _agent(
++        {"agent": {"api_max_retries": 3}},
++        fallback_model=[{"provider": "custom", "model": "alternate-local-model"}],
++    )
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(agent.model)
++        raise RuntimeError("cannot schedule new futures after interpreter shutdown")
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    try:
++        with (
++            patch.object(agent, "_interruptible_api_call", autospec=True,
++                         side_effect=_failed_request),
++            patch("agent.relay_llm.execute", autospec=True,
++                  side_effect=_relay_passthrough),
++        ):
++            result = agent.run_conversation("fixture request")
++
++        assert attempts == ["qwen3-coder:30b"], attempts
++        assert result.get("failure_reason") == "interpreter_shutdown", result
++        assert result.get("failed") is True, result
++        assert result.get("completed") is False, result
++    finally:
++        agent.close()
++
++
++def test_context_overflow_with_auto_compaction_disabled_fails_without_compressing(
++    monkeypatch, tmp_path
++):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    agent = _agent({"compression": {"enabled": False}, "agent": {"api_max_retries": 3}})
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(len(attempts) + 1)
++        raise _ContextOverflowError()
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    try:
++        with (
++            patch.object(agent, "_interruptible_api_call", autospec=True,
++                         side_effect=_failed_request),
++            patch.object(agent, "_compress_context", autospec=True) as compress,
++            patch("agent.relay_llm.execute", autospec=True,
++                  side_effect=_relay_passthrough),
++        ):
++            result = agent.run_conversation("fixture request")
++
++        assert attempts == [1], "disabled auto-compaction must not burn the retry budget"
++        compress.assert_not_called()
++        assert result.get("compaction_disabled") is True, result
++        assert result.get("failed") is True, result
++    finally:
++        agent.close()
++
++
++@pytest.mark.parametrize(
++    ("compression_enabled", "expected_compress_calls"),
++    [(False, 0), (True, 3)],
++)
++def test_wrapped_output_cap_is_clamped_without_false_context_reset(
++    monkeypatch, tmp_path, compression_enabled, expected_compress_calls
++):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    agent = _agent({
++        "compression": {"enabled": compression_enabled},
++        "agent": {"api_max_retries": 3},
++    })
++    requested_caps = []
++
++    def _failed_request(_agent_instance, kwargs):
++        requested_caps.append(kwargs.get("max_output_tokens", kwargs.get("max_tokens")))
++        raise _WrappedOutputCapError()
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    try:
++        with (
++            patch("agent.chat_completion_helpers.interruptible_api_call", autospec=True,
++                  side_effect=_failed_request),
++            patch.object(agent, "_compress_context", autospec=True,
++                         side_effect=RuntimeError("summary unavailable")) as compress,
++            patch("agent.relay_llm.execute", autospec=True,
++                  side_effect=_relay_passthrough),
++            _no_backoff(),
++        ):
++            result = agent.run_conversation("fixture request")
++
++        assert len(requested_caps) == 4, (
++            "one initial request plus three bounded output-cap attempts are expected",
++            requested_caps,
++        )
++        assert requested_caps[0] is None, requested_caps
++        corrected_caps = requested_caps[1:]
++        assert len(set(corrected_caps)) == 1, requested_caps
++        assert 0 < corrected_caps[0] <= 8192, requested_caps
++        assert compress.call_count == expected_compress_calls, compress.call_args_list
++        assert result.get("compaction_disabled") is not True, result
++        assert result.get("compression_exhausted") is not True, result
++        assert result.get("failed") is True, result
++    finally:
++        agent.close()
++
++
++@pytest.mark.parametrize(
++    ("compression_enabled", "expected_compress_calls"),
++    [(False, 0), (True, 1)],
++)
++def test_wrapped_output_cap_recovers_on_corrected_request_without_reset(
++    monkeypatch, tmp_path, compression_enabled, expected_compress_calls
++):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    agent = _agent({
++        "compression": {"enabled": compression_enabled},
++        "agent": {"api_max_retries": 3},
++    })
++    requested_caps = []
++
++    def _request(_agent_instance, kwargs):
++        requested_caps.append(kwargs.get("max_output_tokens", kwargs.get("max_tokens")))
++        if len(requested_caps) == 1:
++            raise _WrappedOutputCapError()
++        if agent.api_mode == "codex_responses":
++            return SimpleNamespace(
++                id="resp-fixture", status="completed", model=agent.model,
++                output=[SimpleNamespace(
++                    type="message", role="assistant", status="completed",
++                    content=[SimpleNamespace(type="output_text", text="Recovered reply")],
++                )],
++                usage=SimpleNamespace(input_tokens=10, output_tokens=2, total_tokens=12),
++            )
++        return SimpleNamespace(
++            id="chatcmpl-fixture", object="chat.completion", model=agent.model,
++            choices=[SimpleNamespace(
++                index=0, finish_reason="stop",
++                message=SimpleNamespace(role="assistant", content="Recovered reply", tool_calls=None),
++            )],
++            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12),
++        )
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    try:
++        with (
++            patch("agent.chat_completion_helpers.interruptible_api_call", autospec=True,
++                  side_effect=_request),
++            patch.object(agent, "_compress_context", autospec=True,
++                         side_effect=RuntimeError("summary unavailable")) as compress,
++            patch("agent.relay_llm.execute", autospec=True,
++                  side_effect=_relay_passthrough),
++        ):
++            result = agent.run_conversation("fixture request")
++
++        assert len(requested_caps) == 2, requested_caps
++        assert requested_caps[0] is None, requested_caps
++        assert 0 < requested_caps[1] <= 8192, requested_caps
++        assert compress.call_count == expected_compress_calls, compress.call_args_list
++        assert result.get("failed") is not True, result
++        assert result.get("compression_exhausted") is not True, result
++        assert "Recovered reply" in str(result), result
++    finally:
++        agent.close()
++
++
++def test_unlisted_status_keeps_upstream_recovery_ladder_when_a_policy_exists():
++    """Only a status-bound error skips 1.0's post-exhaustion ladder: an unlisted 502 still gets
++    its generic budget per cycle plus the configured recovery cycles."""
++    config = {"agent": {
++        "api_max_retries": 2, "auto_recovery_cycles": 1,
++        "http_status_policy": {503: {"max_attempts": 6, "fallback": False}},
++    }}
++    agent = _agent(config)
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(502)
++        raise _HTTPError(502)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_recover_primary_transport", autospec=True, return_value=False),
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == 4, attempts
++    assert result["failed"] is True
++
++
++def test_status_bound_503_is_not_reopened_by_the_recovery_ladder():
++    """The 503 contract is six TOTAL attempts even with 1.0's default recovery ladder enabled."""
++    config = {"agent": {
++        "api_max_retries": 3, "auto_recovery_cycles": 5,
++        "http_status_policy": {503: {"max_attempts": 6, "fallback": False}},
++    }}
++    agent = _agent(config)
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(503)
++        raise _HTTPError(503)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch.object(agent, "_try_recover_primary_transport", autospec=True, return_value=True) as rebuild,
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert len(attempts) == 6, attempts
++    rebuild.assert_not_called()
++    assert result["failed"] is True
++
++
++def _overflow_fallthrough(*_args, **kw):
++    return SimpleNamespace(
++        action="fallthrough", result=None, messages=kw["messages"],
++        active_system_prompt=kw["active_system_prompt"], conversation_history=kw["conversation_history"],
++        approx_tokens=kw["approx_tokens"], compression_attempts=kw["compression_attempts"],
++        is_context_length_error=False, provider_overflow_recovery_pending=False)
++
++
++def test_exhausted_status_bound_skips_early_recovery_branches():
++    """Once a status-bound request is the last allowed attempt, the pre/post-classification
++    recovery branches (pool rotation, payload shrink, ...) are not consulted: they could refund
++    the bound with a "continue" that does not count as an attempt."""
++    from agent import turn_api_error
++
++    config = {"agent": {"http_status_policy": {500: {"max_attempts": 2, "fallback": False}}}}
++    agent = _agent(config)
++    attempts = []
++
++    def _failed_request(_kwargs):
++        attempts.append(500)
++        raise _HTTPError(500)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    with (
++        patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++        patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++        patch.object(turn_api_error, "recover_before_classification", autospec=True,
++                     side_effect=lambda *_a, **kw: (False, kw["active_system_prompt"])) as before,
++        patch.object(turn_api_error, "recover_after_classification", autospec=True,
++                     return_value=(False, False)) as after,
++        patch.object(turn_api_error, "recover_from_overflow", autospec=True,
++                     side_effect=_overflow_fallthrough) as overflow,
++        _no_backoff(),
++    ):
++        result = agent.run_conversation("fixture request")
++
++    assert attempts == [500, 500], attempts
++    assert before.call_count == 1, "the exhausted second attempt must skip pre-classification recovery"
++    assert after.call_count == 1, "the exhausted second attempt must skip post-classification recovery"
++    assert overflow.call_count == 1, "the exhausted second attempt must skip overflow recovery"
++    assert result["failed"] is True
++
++
++def test_veto_fallback_installs_a_context_when_the_classification_has_none():
++    """A classification whose ``error_context`` was replaced by a non-dict (a hook verdict, a
++    hand-built ClassifiedError) still ends vetoed: the flag every fallback path reads is set on a
++    fresh dict, never dropped, and the eager-fallback hint is cleared."""
++    from agent.error_classifier import ClassifiedError, FailoverReason
++    from agent.okengine_http_status_policy import veto_fallback
++
++    classified = ClassifiedError(reason=FailoverReason.overloaded, status_code=503,
++                                 error_context=None, should_fallback=True)
++
++    veto_fallback(classified)
++
++    assert classified.error_context == {"hook_declines_fallback": True}
++    assert classified.should_fallback is False
++
++
++def _connect_refused_error():
++    """The SDK's connection error wrapping the httpx ``ConnectError`` (the socket never opened)."""
++    import httpx
++    import openai
++
++    request = httpx.Request("POST", "http://127.0.0.1:11436/v1/chat/completions")
++    try:
++        try:
++            raise httpx.ConnectError("connection refused", request=request)
++        except httpx.ConnectError as cause:
++            raise openai.APIConnectionError(request=request) from cause
++    except openai.APIConnectionError as wrapped:
++        return wrapped
++
++
++def _completion(agent, text):
++    """A provider reply in the wire shape of the agent's API mode (Qwen Coder uses Responses)."""
++    if agent.api_mode == "codex_responses":
++        return SimpleNamespace(
++            id="resp-fixture", status="completed", model=agent.model,
++            output=[SimpleNamespace(
++                type="message", role="assistant", status="completed",
++                content=[SimpleNamespace(type="output_text", text=text)],
++            )],
++            usage=SimpleNamespace(input_tokens=10, output_tokens=2, total_tokens=12),
++        )
++    return SimpleNamespace(
++        id="chatcmpl-fixture", object="chat.completion", model=agent.model,
++        choices=[SimpleNamespace(index=0, finish_reason="stop",
++                                 message=SimpleNamespace(role="assistant", content=text, tool_calls=None))],
++        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12),
++    )
++
++
++def test_refused_connection_tries_the_fallback_chain_before_the_deferred_primary_rebuild():
++    """An unlisted status (a refused socket has none) keeps 1.0's deferred rebuild: once the
++    generic budget is spent (here before the transport-failure eager fallback arms), the pending
++    fallback chain goes first; when it cannot activate, the primary client is rebuilt once and a
++    fresh cycle completes the turn on the primary."""
++    from agent import auxiliary_client
++
++    config = {"agent": {
++        "api_max_retries": 1, "auto_recovery_cycles": 0,
++        "http_status_policy": {503: {"max_attempts": 6, "fallback": False}},
++    }}
++    agent = _agent(config, fallback_model=[{"provider": "custom", "model": "alternate-local-model"}])
++    events = []
++
++    def _request(_kwargs):
++        events.append(("request", agent.model))
++        if len([e for e in events if e[0] == "request"]) == 1:
++            raise _connect_refused_error()
++        return _completion(agent, "Primary recovered")
++
++    def _no_fallback_client(provider, model=None, **_kwargs):
++        events.append(("fallback", model))
++        return None, None
++
++    def _rebuilt(*_args, **_kwargs):
++        events.append(("rebuild", agent.model))
++        return True
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    try:
++        with (
++            patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_request),
++            patch.object(auxiliary_client, "resolve_provider_client", autospec=True,
++                         side_effect=_no_fallback_client),
++            patch.object(agent, "_try_recover_primary_transport", autospec=True,
++                         side_effect=_rebuilt) as rebuild,
++            patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++            _no_backoff(),
++        ):
++            result = agent.run_conversation("fixture request")
++
++        assert events == [
++            ("request", "qwen3-coder:30b"),
++            ("fallback", "alternate-local-model"),
++            ("rebuild", "qwen3-coder:30b"),
++            ("request", "qwen3-coder:30b"),
++        ], events
++        rebuild.assert_called_once()
++        assert result.get("failed") is not True, result
++        assert result.get("completed") is True, result
++        assert "Primary recovered" in str(result), result
++    finally:
++        agent.close()
++
++
++def test_stop_during_the_recovery_ladder_wait_ends_the_turn_without_another_attempt():
++    """An unlisted 502 reaches 1.0's post-exhaustion ladder; a Stop pressed while the ladder waits
++    ends the turn interrupted (the ladder's non-``continue`` verdict), with no extra request."""
++    from agent import turn_interrupt_exit
++
++    config = {"agent": {
++        "api_max_retries": 2, "auto_recovery_cycles": 2,
++        "http_status_policy": {503: {"max_attempts": 6, "fallback": False}},
++    }}
++    agent = _agent(config)
++    attempts = []
++    waits = []
++    real_sleep = turn_interrupt_exit.interruptible_backoff_sleep
++
++    def _failed_request(_kwargs):
++        attempts.append(502)
++        raise _HTTPError(502)
++
++    def _stop_pressed_during_ladder_wait(agent_arg, wait_time, _retry, **kwargs):
++        waits.append(kwargs["activity_label"])
++        agent_arg.interrupt("operator pressed stop")
++        return real_sleep(agent_arg, wait_time, _retry, **kwargs)
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    try:
++        with (
++            patch.object(agent, "_interruptible_api_call", autospec=True, side_effect=_failed_request),
++            patch.object(agent, "_try_recover_primary_transport", autospec=True, return_value=False),
++            patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++            patch("agent.turn_api_error.interruptible_backoff_sleep", autospec=True, return_value=None),
++            patch.object(turn_interrupt_exit, "interruptible_backoff_sleep", autospec=True,
++                         side_effect=_stop_pressed_during_ladder_wait),
++        ):
++            result = agent.run_conversation("fixture request")
++
++        assert attempts == [502, 502], "the interrupted ladder must not re-enter the retry loop"
++        assert waits == ["auto-recovery wait (1/2)"], waits
++        assert result.get("interrupted") is True, result
++        assert result.get("completed") is False, result
++    finally:
++        agent.close()
++
++
++def _wrapped_output_cap_then_reply(agent, requests):
++    def _request(_agent_instance, kwargs):
++        requests.append(kwargs)
++        if len(requests) == 1:
++            raise _WrappedOutputCapError()
++        return _completion(agent, "Recovered reply")
++    return _request
++
++
++def test_wrapped_output_cap_with_compaction_enabled_retries_on_the_compacted_history():
++    """Compaction enabled and the pass succeeds: the corrected-cap retry carries the compacted
++    transcript, and the turn completes without a reset."""
++    agent = _agent({"compression": {"enabled": True}, "agent": {"api_max_retries": 3}})
++    requests = []
++    compacted_marker = "fixture compacted summary"
++
++    def _compacted(messages, system_message, **_kwargs):
++        return [{"role": "user", "content": compacted_marker}], system_message
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    try:
++        with (
++            patch("agent.chat_completion_helpers.interruptible_api_call", autospec=True,
++                  side_effect=_wrapped_output_cap_then_reply(agent, requests)),
++            patch.object(agent, "_compress_context", autospec=True, side_effect=_compacted) as compress,
++            patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++            _no_backoff(),
++        ):
++            result = agent.run_conversation("fixture request")
++
++        assert len(requests) == 2, requests
++        compress.assert_called_once()
++        assert compacted_marker in json.dumps(requests[1], default=str), (
++            "the corrected-cap retry must be rebuilt from the compacted history")
++        retry_cap = requests[1].get("max_output_tokens", requests[1].get("max_tokens"))
++        assert 0 < retry_cap <= 8192, requests[1]
++        assert result.get("failed") is not True, result
++        assert result.get("compression_exhausted") is not True, result
++        assert "Recovered reply" in str(result), result
++    finally:
++        agent.close()
++
++
++def test_wrapped_output_cap_defers_when_another_path_holds_the_compaction_lock():
++    """Compaction enabled but another path holds this session's compression lock: the turn ends
++    deferred (not failed, never ``compression_exhausted``) instead of re-sending the request."""
++    agent = _agent({"compression": {"enabled": True}, "agent": {"api_max_retries": 3}})
++    requests = []
++
++    def _lock_held(messages, system_message, **_kwargs):
++        agent._compression_skipped_due_to_lock = "background-compactor"
++        return messages, system_message
++
++    def _relay_passthrough(kwargs, call, **_metadata):
++        return call(kwargs)
++
++    try:
++        with (
++            patch("agent.chat_completion_helpers.interruptible_api_call", autospec=True,
++                  side_effect=_wrapped_output_cap_then_reply(agent, requests)),
++            patch.object(agent, "_compress_context", autospec=True, side_effect=_lock_held) as compress,
++            patch("agent.relay_llm.execute", autospec=True, side_effect=_relay_passthrough),
++            _no_backoff(),
++        ):
++            result = agent.run_conversation("fixture request")
++
++        assert len(requests) == 1, "a lock-deferred turn must not re-send the request"
++        compress.assert_called_once()
++        assert result.get("compression_deferred") is True, result
++        assert result.get("failed") is not True, result
++        assert result.get("compression_exhausted") is not True, result
++    finally:
++        agent.close()

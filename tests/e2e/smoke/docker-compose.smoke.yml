@@ -1,0 +1,147 @@
+# Production-like release stack — read/render surfaces plus the narrow review-only write surface
+# over a disposable copy of the frozen seed. Deliberately no gateway/model: the workflows are
+# deterministic and require no external credentials.
+# Ports bind to loopback only. Brought up + torn down by smoke-e2e.sh.
+#
+# Image names are SCOPED to the smoke stack (okengine-smoke-<svc>:<run id>) and must never equal a
+# name a deployment references (okengine#1033). Under the old okengine-reader/-mcp/-cockpit/
+# -review-write names, a local `smoke-e2e.sh` build on a deploy host silently moved the live
+# deployments' :latest tags to unreleased branch code. CI overrides these with the immutable
+# registry digests from ci/release_images.py. Pinned by tests/test_smoke_image_scope.py.
+name: okengine-smoke
+
+services:
+  reader:
+    build:
+      context: ../../../
+      dockerfile: okengine-reader/Dockerfile
+      args:
+        PYTHON_BASE_IMAGE: ${OKENGINE_PYTHON_BASE_IMAGE:-python:3.13-slim-trixie@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d}
+        NODE_BASE_IMAGE: ${OKENGINE_NODE_BASE_IMAGE:-node@sha256:d20a7b8b4184bf74fe77499b5460a3d69e582bc733d50287e40c3fe791764851}
+    image: okengine-smoke-reader:${SMOKE_RUN_ID:-local}
+    container_name: okengine-smoke-reader
+    restart: "no"
+    pids_limit: 256
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    ports: ["127.0.0.1:9880:9200"]
+    environment:
+      - OKENGINE_TRUST=public
+      - OKENGINE_BIND=127.0.0.1
+    volumes: ["${SMOKE_VAULT:-./vault}:/vault:ro"]
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M, pids: 256}
+
+  okengine-mcp:
+    build:
+      context: ../../../
+      dockerfile: okengine-mcp/Dockerfile
+      args:
+        PYTHON_BASE_IMAGE: ${OKENGINE_PYTHON_BASE_IMAGE:-python:3.13-slim-trixie@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d}
+        NODE_BASE_IMAGE: ${OKENGINE_NODE_BASE_IMAGE:-node@sha256:d20a7b8b4184bf74fe77499b5460a3d69e582bc733d50287e40c3fe791764851}
+    image: okengine-smoke-mcp:${SMOKE_RUN_ID:-local}
+    container_name: okengine-smoke-mcp
+    restart: "no"
+    user: "${SMOKE_UID:-1000}:${SMOKE_GID:-1000}"
+    pids_limit: 256
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    ports: ["127.0.0.1:8880:8730"]
+    environment:
+      - WIKI_PATH=/opt/vault
+      - OKENGINE_MCP_TRANSPORT=streamable-http
+      - OKENGINE_MCP_TOKEN=okengine-local
+      # The container binds 0.0.0.0 (baked) so the 127.0.0.1:8880 port map can reach it, which makes
+      # the server see itself as "exposed" — with the built-in DEFAULT token that trips the okengine#50
+      # fail-CLOSED guard and the container EXITS at startup (so the MCP surface was never actually up
+      # in smoke). This is a throwaway loopback-only smoke stack, so accept the well-known token
+      # explicitly; without this the B7.6 MCP smoke check hits connection-refused (invariant-audit).
+      - OKENGINE_MCP_ALLOW_DEFAULT_TOKEN=1
+    volumes:
+      - ${SMOKE_VAULT:-./vault}:/opt/vault:ro
+      - ${SMOKE_QMD:-./qmd}:/opt/data/qmd
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 1G, pids: 256}
+
+  cockpit:
+    build:
+      context: ../../../
+      dockerfile: okengine-cockpit/Dockerfile
+      args:
+        PYTHON_BASE_IMAGE: ${OKENGINE_PYTHON_BASE_IMAGE:-python:3.13-slim-trixie@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d}
+        NODE_BASE_IMAGE: ${OKENGINE_NODE_BASE_IMAGE:-node@sha256:d20a7b8b4184bf74fe77499b5460a3d69e582bc733d50287e40c3fe791764851}
+    image: okengine-smoke-cockpit:${SMOKE_RUN_ID:-local}
+    container_name: okengine-smoke-cockpit
+    restart: "no"
+    pids_limit: 256
+    cpus: 1.5
+    mem_limit: 1g
+    memswap_limit: 1g
+    ports: ["127.0.0.1:9881:9200"]
+    environment:
+      - VAULT_DIR=/vault
+      - OKENGINE_TRUST=public
+      - OKENGINE_BIND=127.0.0.1
+      # marp render-on-miss for the weekly deck: the home-less container uid needs HOME/TMPDIR/XDG
+      # pointed at writable paths or chromium EACCES-404s the deck PDF (the deck-render gotcha).
+      - HOME=/tmp/cockpit-home
+      - TMPDIR=/tmp
+      - XDG_CACHE_HOME=/tmp/cockpit-cache
+    volumes: ["${SMOKE_VAULT:-./vault}:/vault:ro"]
+    deploy:
+      resources:
+        limits: {cpus: "1.5", memory: 1G, pids: 256}
+
+  review-write:
+    build:
+      context: ../../../
+      dockerfile: okengine-mcp/Dockerfile.review
+      args:
+        PYTHON_BASE_IMAGE: ${OKENGINE_PYTHON_BASE_IMAGE:-python:3.13-slim-trixie@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d}
+    image: okengine-smoke-review-write:${SMOKE_RUN_ID:-local}
+    container_name: okengine-smoke-review-write
+    restart: "no"
+    user: "${SMOKE_UID:-1000}:${SMOKE_GID:-1000}"
+    pids_limit: 128
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    ports: ["127.0.0.1:8881:8731"]
+    environment:
+      - WIKI_PATH=/opt/vault
+      - OKENGINE_WRITE_TRANSPORT=http
+      - OKENGINE_WRITE_REVIEW_ONLY=1
+      - OKENGINE_WRITE_HOST=0.0.0.0
+      - OKENGINE_WRITE_PORT=8731
+      - OKENGINE_WRITE_TOKEN=okengine-smoke-review-secret
+    volumes: ["${SMOKE_VAULT:-./vault}:/opt/vault"]
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M, pids: 128}
+
+  responses-gateway:
+    build:
+      context: ../../../
+      dockerfile: tests/e2e/smoke/Dockerfile.fault-gateway
+      args:
+        PYTHON_BASE_IMAGE: ${OKENGINE_PYTHON_BASE_IMAGE:-python:3.13-slim-trixie@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d}
+    image: okengine-smoke-fault-gateway:${SMOKE_RUN_ID:-local}
+    container_name: okengine-smoke-responses-gateway
+    restart: "no"
+    # The performance lane creates 100 simultaneous virtual users.  ThreadingHTTPServer uses one
+    # thread per in-flight request, so the harness needs room for all users plus its main thread;
+    # keep it bounded, but do not turn a 64-PID test-fixture ceiling into a false product timeout.
+    pids_limit: 128
+    cpus: 0.5
+    mem_limit: 128m
+    memswap_limit: 128m
+    ports: ["127.0.0.1:8882:8080"]
+    tmpfs:
+      - /fault-disk:size=64k,mode=1777
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 128M, pids: 128}

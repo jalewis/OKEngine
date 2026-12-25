@@ -1,0 +1,31 @@
+# Narrow, bridge-only human-review write service. Build context is the engine
+# repository root so write_server keeps its normal repository-relative imports.
+ARG PYTHON_BASE_IMAGE=python:3.13-slim-trixie@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d
+FROM ${PYTHON_BASE_IMAGE} AS wheel
+WORKDIR /build
+COPY src/ ./src/
+COPY tools/schema_validator.py tools/policy_plane.py ./tools/
+COPY okengine-mcp/output_contract_enforce.py okengine-mcp/converge.py ./okengine-mcp/
+COPY scripts/cron/id_lib.py scripts/cron/schema_lib.py scripts/cron/id_index.py scripts/cron/okf_migrate.py ./scripts/cron/
+COPY scripts/build_engine_wheel.py ./scripts/build_engine_wheel.py
+COPY config/base-schema.yaml ./config/base-schema.yaml
+RUN python scripts/build_engine_wheel.py --out /wheel
+
+FROM ${PYTHON_BASE_IMAGE}
+
+WORKDIR /engine
+COPY okengine-mcp/requirements.txt /engine/requirements.txt
+COPY --from=wheel /wheel/ /wheel/
+RUN pip install --no-cache-dir -r /engine/requirements.txt /wheel/*.whl
+
+COPY okengine-mcp/write_server.py /engine/okengine-mcp/write_server.py
+COPY config/policy/catalog.yaml /engine/config/policy/catalog.yaml
+
+ENV WIKI_PATH=/opt/vault \
+    OKENGINE_WRITE_TRANSPORT=http \
+    OKENGINE_WRITE_REVIEW_ONLY=1 \
+    OKENGINE_WRITE_HOST=0.0.0.0 \
+    OKENGINE_WRITE_PORT=8731
+EXPOSE 8731
+
+CMD ["python", "/engine/okengine-mcp/write_server.py"]
