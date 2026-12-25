@@ -14,6 +14,11 @@ Notable changes to the OKEngine layer. Versions track `engine_release` in
 > **About panel** (reader/cockpit deployment purpose + composition from live state); and now **pack
 > bundles** (v0.10.0). If you are jumping from v0.3.5, read v0.4.0 onward.
 
+## Unreleased
+
+- **The type check runs again with rpds-py 2026.12.2.** Its type stubs use syntax that only Python 3.12
+  can parse, and the check targets 3.11, so it stopped before reading any OKEngine code.
+
 ## v0.16.5
 
 PATCH. The invariant-audit Workflow was not run; the bounded re-verification (checklist 2b) covers
